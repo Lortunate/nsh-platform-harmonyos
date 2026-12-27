@@ -75,6 +75,13 @@ impl Node {
                 }
                 if event == EventKind::Focus {
                     self.key_focus.replace(self.weak.clone());
+                    if let Some(route) = self.dispatcher.upgrade() {
+                        route.keyboard.lock().unwrap().custom_ime_attach_failed = None;
+                        if crate::input::keyboard::is_surface_custom_ime_active(self, &route) {
+                            let surface_id = crate::app::session::dispatcher_surface_id(&route);
+                            self.host.claim_custom_ime_surface(surface_id, &route);
+                        }
+                    }
                 } else if self.key_focus.borrow().ptr_eq(&self.weak) {
                     self.key_focus.replace(Default::default());
                 }
@@ -110,6 +117,11 @@ impl Node {
                         event == EventKind::Focus,
                     )
                 });
+                self.sync_custom_ime();
+            }
+            if event == EventKind::Dismiss {
+                self.clear_custom_ime_attach_failed();
+                self.sync_custom_ime();
             }
             self.control.dispatch_event(self.id, event, payload);
         }

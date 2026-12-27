@@ -48,9 +48,17 @@ mod dev_presentation;
 #[allow(dead_code)]
 mod editor_state;
 
+#[path = "../../src/input/custom_ime.rs"]
+#[allow(dead_code)]
+mod custom_ime;
+
 #[path = "../../src/input/intercept.rs"]
 #[allow(dead_code)]
 mod input_intercept;
+
+#[path = "../../src/services/dialog_policy.rs"]
+#[allow(dead_code)]
+mod dialog_policy;
 
 #[path = "../../src/services/executor.rs"]
 mod executor;
@@ -932,6 +940,1058 @@ function sliceBetween(src, from, until) {
     }
 
     #[test]
+    fn arkts_native_ime_custom_view_contracts() {
+        run_node_script(
+            "ArkTS NativeIme custom-view IME contracts",
+            r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { stripTypeScriptTypes } = require('node:module');
+
+const src = fs
+  .readFileSync(path.join(process.cwd(), 'arkts/src/main/ets/core/NativeIme.ets'), 'utf8')
+  .replace(/^import .*$/gm, '')
+  .replace(/\bexport\s+/g, '');
+
+const inputMethodMock = {
+  TextInputType: { TEXT: 0 },
+  EnterKeyType: { UNSPECIFIED: 0 },
+  getController: () => { throw new Error('expected injected controller'); },
+};
+
+const { CustomImeController } = new Function(
+  'inputMethod',
+  stripTypeScriptTypes(src) + '\nreturn { CustomImeController };',
+)(inputMethodMock);
+
+(async () => {
+  const listeners = new Map();
+  let attached = false;
+  let attachCalls = [];
+  let detachCalls = 0;
+  let showCalls = 0;
+  let cursorCalls = [];
+  let pendingAttachResolve = null;
+  let pendingAttachReject = null;
+  let syncAttachThrow = false;
+  let failPostAttachListener = false;
+  let failPreviewListener = false;
+  let failDetachMode = null;
+
+  const ctrl = {
+    on(type, cb) {
+      if (failPreviewListener && type === 'finishTextPreview') {
+        throw new Error('preview registration failed');
+      }
+      // HarmonyOS throws 12800009 if post-attach callbacks are registered before attach().
+      if ((!attached || failPostAttachListener) && type !== 'setPreviewText' && type !== 'finishTextPreview') {
+        const err = new Error('input method client detached');
+        err.code = 12800009;
+        throw err;
+      }
+      listeners.set(type, cb);
+    },
+    off(type, cb) {
+      if (cb === undefined || listeners.get(type) === cb) {
+        listeners.delete(type);
+      }
+    },
+    attach(showKeyboard, config) {
+      attachCalls.push({ showKeyboard, config });
+      if (syncAttachThrow) {
+        throw new Error('sync attach failure');
+      }
+      return new Promise((resolve, reject) => {
+        pendingAttachResolve = () => {
+          attached = true;
+          resolve();
+        };
+        pendingAttachReject = (err) => {
+          reject(err ?? new Error('attach rejected'));
+        };
+      });
+    },
+    detach() {
+      detachCalls += 1;
+      if (failDetachMode === 'throw') {
+        throw new Error('sync detach failed');
+      }
+      if (failDetachMode === 'reject') {
+        return Promise.reject(new Error('async detach failed'));
+      }
+      attached = false;
+      return Promise.resolve();
+    },
+    updateCursor(cursor) {
+      cursorCalls.push(cursor);
+      return Promise.resolve();
+    },
+    showTextInput() {
+      showCalls += 1;
+      return Promise.resolve();
+    },
+  };
+
+  const emitted = [];
+  const ime = new CustomImeController((token, nodeId, kind, text, count) => {
+    emitted.push([token, nodeId, kind, text, count]);
+  }, ctrl);
+
+  // 1. Preview listeners bind BEFORE attach(); post-attach listeners bind AFTER attach() resolves.
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 1, nodeId: 42, windowId: 700, showKeyboard: false,
+    left: 100, top: 200, width: 1, height: 1,
+  }));
+  assert.equal(attachCalls.length, 1);
+  assert.equal(attachCalls[0].showKeyboard, false);
+  assert.equal(attachCalls[0].config.windowId, 700);
+  assert.ok(listeners.has('setPreviewText'));
+  assert.ok(listeners.has('finishTextPreview'));
+  assert.equal(listeners.has('insertText'), false);
+
+  pendingAttachResolve();
+  await Promise.resolve();
+  assert.ok(listeners.has('insertText'));
+  assert.ok(listeners.has('deleteLeft'));
+  assert.ok(listeners.has('sendFunctionKey'));
+
+  // 2. Incremental setPreviewText with Range -> finishTextPreview commits preview;
+  //    insertText("") after preview clears preview & emits empty insert; insertText("") without
+  //    preview is a no-op; deleteLeft/deleteRight clamp to 128 and ignore <= 0 / NaN.
+  listeners.get('setPreviewText')('ni', { start: -1, end: -1 });
+  listeners.get('setPreviewText')('hao', { start: 2, end: 2 });
+  listeners.get('finishTextPreview')();
+  listeners.get('setPreviewText')('ni', { start: -1, end: -1 });
+  listeners.get('insertText')('你');
+  listeners.get('finishTextPreview')();
+  listeners.get('setPreviewText')('temp', { start: -1, end: -1 });
+  listeners.get('insertText')('');
+  listeners.get('insertText')('');
+  listeners.get('finishTextPreview')();
+  listeners.get('deleteLeft')(0);
+  listeners.get('deleteRight')(0);
+  listeners.get('deleteLeft')(Number.NaN);
+  listeners.get('deleteLeft')(Number.POSITIVE_INFINITY);
+  listeners.get('deleteRight')(-5);
+  listeners.get('deleteLeft')(1);
+  listeners.get('deleteRight')(5000);
+  listeners.get('deleteLeft')(3_000_000_000);
+  listeners.get('sendFunctionKey')({ enterKeyType: 0 });
+  listeners.get('moveCursor')(3);
+  assert.deepEqual(emitted, [
+    [1, 42, 'preview', 'ni', 0],
+    [1, 42, 'preview', 'nihao', 0],
+    [1, 42, 'finish-preview', 'nihao', 0],
+    [1, 42, 'preview', 'ni', 0],
+    [1, 42, 'insert', '你', 0],
+    [1, 42, 'finish-preview', '', 0],
+    [1, 42, 'preview', 'temp', 0],
+    [1, 42, 'insert', '', 0],
+    [1, 42, 'finish-preview', '', 0],
+    [1, 42, 'delete-left', '', 1],
+    [1, 42, 'delete-right', '', 128],
+    [1, 42, 'delete-left', '', 128],
+    [1, 42, 'enter', '', 0],
+    [1, 42, 'move-cursor', '', 3],
+  ]);
+
+  // 3. Re-attaching same (token, nodeId, windowId) only updates cursor when coordinates change;
+  //    mismatched token on cursor/show is ignored.
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 1, nodeId: 42, windowId: 700, showKeyboard: false,
+    left: 100, top: 200, width: 1, height: 1,
+  }));
+  assert.equal(attachCalls.length, 1);
+  assert.equal(cursorCalls.length, 0);
+  ime.execute(JSON.stringify({
+    op: 'cursor', token: 999, nodeId: 42, left: 120, top: 240, width: 1, height: 1,
+  }));
+  assert.equal(cursorCalls.length, 0);
+  ime.execute(JSON.stringify({
+    op: 'cursor', token: 1, nodeId: 42, left: 120, top: 240, width: 1, height: 1,
+  }));
+  assert.equal(cursorCalls.length, 1);
+  assert.deepEqual(cursorCalls[0], { left: 120, top: 240, width: 1, height: 1 });
+  ime.execute(JSON.stringify({ op: 'show', token: 1, nodeId: 42 }));
+  assert.equal(showCalls, 1);
+  ime.execute(JSON.stringify({ op: 'show', token: 2, nodeId: 42 }));
+  assert.equal(showCalls, 1);
+
+  // 4. Overlapping input alerts use refcount; yielding active custom IME emits "attach-failed"
+  //    without calling controller.detach().
+  emitted.length = 0;
+  const releaseAlert1 = ime.acquireAlertInput();
+  assert.equal(detachCalls, 0);
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(emitted, [[1, 42, 'attach-failed', '', 0]]);
+  const releaseAlert2 = ime.acquireAlertInput();
+  releaseAlert1();
+  // Second overlapping alert is still active -> attach must still be refused.
+  emitted.length = 0;
+  ime.execute(JSON.stringify({ op: 'attach', token: 2, nodeId: 42, windowId: 700, showKeyboard: true }));
+  assert.equal(attachCalls.length, 1);
+  assert.deepEqual(emitted, [[2, 42, 'attach-failed', '', 0]]);
+  releaseAlert2();
+  releaseAlert2(); // idempotent
+
+  emitted.length = 0;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 3, nodeId: 42, windowId: 700, showKeyboard: false,
+    left: 100, top: 200, width: 1, height: 1,
+  }));
+  pendingAttachResolve();
+  await Promise.resolve();
+  assert.equal(attachCalls.length, 2);
+
+  // Native editor focusing yields custom IME without calling controller.detach() and notifies Rust.
+  ime.setNativeEditorFocused(true);
+  assert.equal(detachCalls, 0);
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(emitted, [[3, 42, 'attach-failed', '', 0]]);
+  emitted.length = 0;
+  ime.execute(JSON.stringify({ op: 'attach', token: 4, nodeId: 42, windowId: 700, showKeyboard: false }));
+  assert.equal(attachCalls.length, 2);
+  assert.deepEqual(emitted, [[4, 42, 'attach-failed', '', 0]]);
+  // Queued blur detach after native editor focused also must not detach native editor's IME.
+  ime.execute(JSON.stringify({ op: 'detach', abandon: false }));
+  assert.equal(detachCalls, 0);
+
+  // 5. Re-attaching after native editor blurs, then detaching while attach() is in flight
+  //    (with no prior native session), avoids premature detach() and releases once attach resolves.
+  ime.setNativeEditorFocused(false);
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 5, nodeId: 99, windowId: 700, showKeyboard: true,
+    left: 10, top: 20, width: 1, height: 1,
+  }));
+  assert.equal(attachCalls.length, 3);
+  assert.equal(attachCalls[2].showKeyboard, true);
+  ime.execute(JSON.stringify({ op: 'detach', abandon: false }));
+  assert.equal(detachCalls, 0);
+  pendingAttachResolve();
+  await Promise.resolve();
+  assert.equal(detachCalls, 1);
+  assert.equal(listeners.size, 0);
+
+  // 6. Rejected attach() and synchronously throwing attach() with no prior live session
+  //    make 0 controller.detach() calls and emit "attach-failed"; post-attach listener failure
+  //    detaches the newly created session and emits "attach-failed".
+  emitted.length = 0;
+  const detachBeforeRejectNoPrior = detachCalls;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 6, nodeId: 55, windowId: 700, showKeyboard: true,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  pendingAttachReject(new Error('imf busy'));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(detachCalls, detachBeforeRejectNoPrior, 'rejected attach without prior session must not call detach');
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(emitted, [[6, 55, 'attach-failed', '', 0]]);
+
+  emitted.length = 0;
+  syncAttachThrow = true;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 7, nodeId: 56, windowId: 700, showKeyboard: true,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  syncAttachThrow = false;
+  assert.equal(detachCalls, detachBeforeRejectNoPrior, 'sync throw attach without prior session must not call detach');
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(emitted, [[7, 56, 'attach-failed', '', 0]]);
+
+  emitted.length = 0;
+  failPostAttachListener = true;
+  const detachBeforeBindFail = detachCalls;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 8, nodeId: 57, windowId: 700, showKeyboard: false,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  pendingAttachResolve();
+  await Promise.resolve();
+  failPostAttachListener = false;
+  assert.equal(listeners.size, 0);
+  assert.equal(detachCalls, detachBeforeBindFail + 1);
+  assert.deepEqual(emitted, [[8, 57, 'attach-failed', '', 0]]);
+
+  // Failing preview listener registration aborts BEFORE controller.attach(), unbinds partial
+  // preview listener, resets state, and emits "attach-failed".
+  emitted.length = 0;
+  failPreviewListener = true;
+  const attachCountBeforePreviewFail = attachCalls.length;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 9, nodeId: 58, windowId: 700, showKeyboard: true,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  failPreviewListener = false;
+  assert.equal(attachCalls.length, attachCountBeforePreviewFail, 'must not call controller.attach on preview bind failure');
+  assert.equal(listeners.size, 0, 'partial setPreviewText listener must be unbound');
+  assert.deepEqual(emitted, [[9, 58, 'attach-failed', '', 0]]);
+
+  // 7. Cross-surface colliding nodeId (same nodeId=10, distinct token 10 -> 11) starts a fresh
+  //    attachment, resets previewText, and ignores stale generation callbacks.
+  emitted.length = 0;
+  const attachCountBeforeSwitch = attachCalls.length;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 10, nodeId: 10, windowId: 700, showKeyboard: false,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  pendingAttachResolve();
+  await Promise.resolve();
+  const stalePreview = listeners.get('setPreviewText');
+  const staleFinish = listeners.get('finishTextPreview');
+  const staleInsert = listeners.get('insertText');
+  stalePreview('old', { start: -1, end: -1 });
+  assert.deepEqual(emitted, [[10, 10, 'preview', 'old', 0]]);
+
+  emitted.length = 0;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 11, nodeId: 10, windowId: 700, showKeyboard: false,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  assert.equal(attachCalls.length, attachCountBeforeSwitch + 2, 'distinct token with same nodeId must re-attach');
+  stalePreview('stale', { start: -1, end: -1 });
+  staleFinish();
+  staleInsert('leak');
+  assert.deepEqual(emitted, []);
+
+  pendingAttachResolve();
+  await Promise.resolve();
+  stalePreview('stale2', { start: -1, end: -1 });
+  staleFinish();
+  staleInsert('leak2');
+  assert.deepEqual(emitted, []);
+
+  // Token 11's own callbacks route cleanly to token 11 with a fresh preview buffer.
+  listeners.get('setPreviewText')('ok', { start: 0, end: 1 });
+  listeners.get('finishTextPreview')();
+  assert.deepEqual(emitted, [
+    [11, 10, 'preview', 'ok', 0],
+    [11, 10, 'finish-preview', 'ok', 0],
+  ]);
+
+  // 7b. Failed replacement attach() while a previous OS IMF session (token 11) is live
+  //     must detach the native IMF session so it is never stranded with zero listeners.
+  emitted.length = 0;
+  failPreviewListener = true;
+  const detachBeforeReplacementPreviewFail = detachCalls;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 12, nodeId: 11, windowId: 700, showKeyboard: true,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  failPreviewListener = false;
+  assert.equal(
+    detachCalls,
+    detachBeforeReplacementPreviewFail + 1,
+    'replacement preview bind failure must detach prior live native IMF session',
+  );
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(emitted, [[12, 11, 'attach-failed', '', 0]]);
+
+  // Re-establish live token 13, then fail replacement token 14 via async rejection.
+  emitted.length = 0;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 13, nodeId: 12, windowId: 700, showKeyboard: false,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  pendingAttachResolve();
+  await Promise.resolve();
+  const detachBeforeReplacementReject = detachCalls;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 14, nodeId: 13, windowId: 700, showKeyboard: false,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  pendingAttachReject(new Error('replacement rejected'));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(
+    detachCalls,
+    detachBeforeReplacementReject + 1,
+    'replacement attach rejection must detach prior live native IMF session',
+  );
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(emitted, [[14, 13, 'attach-failed', '', 0]]);
+
+  // 7c. Transient controller.detach() failures (sync throw or async rejection) keep
+  //     nativeSessionActive=true so subsequent detach(false) / close() retries cleanly.
+  emitted.length = 0;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 15, nodeId: 14, windowId: 700, showKeyboard: false,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  pendingAttachResolve();
+  await Promise.resolve();
+  const detachBeforeRejectRetry = detachCalls;
+  failDetachMode = 'reject';
+  ime.execute(JSON.stringify({ op: 'detach', abandon: false }));
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(detachCalls, detachBeforeRejectRetry + 1);
+  // First detach rejected -> nativeSessionActive stayed true -> sync throw retry still keeps it true.
+  failDetachMode = 'throw';
+  ime.execute(JSON.stringify({ op: 'detach', abandon: false }));
+  assert.equal(detachCalls, detachBeforeRejectRetry + 2);
+  // Third attempt succeeds and clears nativeSessionActive so a 4th detach is a no-op.
+  failDetachMode = null;
+  ime.execute(JSON.stringify({ op: 'detach', abandon: false }));
+  await Promise.resolve();
+  assert.equal(detachCalls, detachBeforeRejectRetry + 3);
+  ime.execute(JSON.stringify({ op: 'detach', abandon: false }));
+  assert.equal(detachCalls, detachBeforeRejectRetry + 3);
+
+  // 7d. Lifecycle gating: a queued attach delivered after host transitions to inactive
+  //     must NOT call controller.attach() and must emit "attach-failed"; in-flight attach
+  //     that resolves after host becomes inactive detaches and emits "attach-failed";
+  //     53-bit tokens above u32::MAX round-trip cleanly without 32-bit truncation.
+  emitted.length = 0;
+  const attachCountBeforeInactive = attachCalls.length;
+  ime.setHostActive(false);
+  ime.detach(false);
+  ime.execute(JSON.stringify({
+    op: 'attach', token: 4294967303, nodeId: 15, windowId: 700, showKeyboard: true,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  assert.equal(attachCalls.length, attachCountBeforeInactive, 'must not attach while host is inactive');
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(emitted, [[4294967303, 15, 'attach-failed', '', 0]]);
+
+  // Re-activating host accepts the 53-bit token and routes events with full precision.
+  emitted.length = 0;
+  ime.setHostActive(true);
+  const bigToken = 4294967304;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: bigToken, nodeId: 15, windowId: 700, showKeyboard: false,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  pendingAttachResolve();
+  await Promise.resolve();
+  listeners.get('insertText')('ok');
+  assert.deepEqual(emitted, [[bigToken, 15, 'insert', 'ok', 0]]);
+
+  // Host becoming inactive while attach is in flight detaches and emits attach-failed.
+  emitted.length = 0;
+  const detachBeforeInFlightInactive = detachCalls;
+  ime.execute(JSON.stringify({
+    op: 'attach', token: bigToken + 1, nodeId: 16, windowId: 700, showKeyboard: false,
+    left: 0, top: 0, width: 1, height: 1,
+  }));
+  ime.setHostActive(false);
+  pendingAttachResolve();
+  await Promise.resolve();
+  assert.equal(detachCalls, detachBeforeInFlightInactive + 1);
+  assert.equal(listeners.size, 0);
+  assert.deepEqual(emitted, [[bigToken + 1, 16, 'attach-failed', '', 0]]);
+  ime.setHostActive(true);
+
+  // 8. ComponentRuntimeContext tracks focused native editors as a Set and releases
+  //    editorFocusHandler(false) when a focused editor retires without emitting "blur",
+  //    and HostSession.onLifecycleChanged detaches customIme on ANY non-active lifecycle ("inactive" | "background").
+  const hostSrc = fs.readFileSync(path.join(process.cwd(), 'arkts/src/main/ets/core/NshHost.ets'), 'utf8');
+  assert.ok(
+    hostSrc.includes('if (lifecycle !== "active") {\n      this.customIme.detach(false);\n    }'),
+    'HostSession.onLifecycleChanged must detach customIme on inactive and background lifecycles',
+  );
+  const ctxStart = hostSrc.indexOf('class ComponentRuntimeContext');
+  const ctxEnd = hostSrc.indexOf('class HostEnvironmentListener', ctxStart);
+  assert.ok(ctxStart >= 0 && ctxEnd > ctxStart, 'ComponentRuntimeContext not found');
+  const ctxCode = hostSrc
+    .slice(ctxStart, ctxEnd)
+    .replace('implements NshRuntimeContext', '');
+  const { ComponentRuntimeContext } = new Function(
+    'ThemeColorMode',
+    'closeHostPastedFilesFds',
+    stripTypeScriptTypes(ctxCode) + '\nreturn { ComponentRuntimeContext };',
+  )({ SYSTEM: 0, LIGHT: 1, DARK: 2 }, () => {});
+
+  const retiredIds = [];
+  const focusTransitions = [];
+  const runtimeCtx = new ComponentRuntimeContext(
+    {},
+    {
+      nshEditorEvent: () => ({ accepted: true, count: 1 }),
+      nshRetireNativeNode: (id) => { retiredIds.push(id); },
+    },
+  );
+  runtimeCtx.setEditorFocusHandler((focused) => focusTransitions.push(focused));
+  runtimeCtx.editorEvent(100, { kind: 'focus' });
+  runtimeCtx.editorEvent(101, { kind: 'focus' });
+  runtimeCtx.editorEvent(100, { kind: 'blur' });
+  assert.deepEqual(focusTransitions, [true], 'must stay active while editor 101 is still focused');
+  runtimeCtx.retireNativeNode(101);
+  assert.deepEqual(retiredIds, [101]);
+  assert.deepEqual(focusTransitions, [true, false], 'retireNativeNode must clear focus without blur');
+
+  runtimeCtx.editorEvent(102, { kind: 'focus' });
+  runtimeCtx.deactivate();
+  assert.deepEqual(focusTransitions, [true, false, true, false]);
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#,
+        );
+    }
+
+    #[test]
+    fn arkts_native_alerts_nsh_spec_contracts() {
+        run_node_script(
+            "ArkTS NativeAlerts NSH spec contracts",
+            r#"
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { stripTypeScriptTypes } = require('node:module');
+
+const src = fs.readFileSync(path.join(process.cwd(), 'arkts/src/main/ets/core/NativeAlerts.ets'), 'utf8');
+const sliceBetween = (from, until) => {
+  const a = src.indexOf(from);
+  const b = src.indexOf(until, a + from.length);
+  assert.ok(a >= 0 && b > a, 'Missing marker: ' + from + ' .. ' + until);
+  return src.slice(a, b);
+};
+
+// Strip ArkUI V2 decorators (`@ObservedV2`, `@Trace`) so Node executes the real AlertContent logic.
+const code = sliceBetween('interface NativeAlertButton', '@ComponentV2\nstruct MultiButtonAlert')
+  .replace(/^\s*@ObservedV2\s*$/gm, '')
+  .replace(/^\s*@Trace\s+/gm, '  ')
+  .replace(/\bexport\s+/g, '');
+
+const mod = new Function(
+  'ThemeColorMode',
+  'ButtonRole',
+  'AdvancedDialogV2Button',
+  'ColorMetrics',
+  '$r',
+  stripTypeScriptTypes(code) +
+    '\nreturn { AlertContent, resolveDefaultButtonIndex, resolveFocusButtonIndex, resolveSheetBackground };',
+)(
+  { SYSTEM: 0, LIGHT: 1, DARK: 2 },
+  { NORMAL: 0, ERROR: 1 },
+  class AdvancedDialogV2Button {
+    constructor(opts) { Object.assign(this, opts); }
+  },
+  { numeric: (v) => ({ numeric: v }) },
+  (name) => ({ resource: name }),
+);
+
+// 1. Default button picks LAST "default" action, never destructive or cancel;
+//    initial focus falls back to cancel, never destructive.
+assert.equal(
+  mod.resolveDefaultButtonIndex([
+    { style: 'cancel' },
+    { style: 'default' },
+    { style: 'default' },
+  ]),
+  2,
+);
+assert.equal(
+  mod.resolveDefaultButtonIndex([
+    { style: 'cancel' },
+    { style: 'destructive', destructive: true },
+  ]),
+  -1,
+);
+assert.equal(
+  mod.resolveFocusButtonIndex(
+    [
+      { style: 'cancel' },
+      { style: 'destructive', destructive: true },
+    ],
+    -1,
+  ),
+  0,
+);
+assert.equal(
+  mod.resolveFocusButtonIndex([{ style: 'destructive', destructive: true }], -1),
+  -1,
+);
+
+// 2. AlertContent with required empty input disables non-cancel buttons, blocks
+//    direct action invocation and Return (calling keepEditableState), then enables
+//    and submits the LAST default button once text is entered.
+let picked = [];
+let closed = 0;
+let observedText = [];
+let keptOpen = 0;
+const alert = new mod.AlertContent(
+  {
+    ui: {},
+    title: 'Rename',
+    message: '',
+    autoCancel: false,
+    sheet: false,
+    appearance: 'dark',
+    input: {
+      text: '',
+      placeholder: 'Name',
+      selectAll: true,
+      required: true,
+      onChange: (v) => observedText.push(v),
+    },
+    buttons: [
+      { value: 'Cancel', style: 'cancel', action: () => picked.push('cancel') },
+      { value: 'Draft', style: 'default', action: () => picked.push('draft') },
+      { value: 'Save', style: 'default', action: () => picked.push('save') },
+    ],
+    onDidDisappear: () => {},
+  },
+  (action) => { action(); closed += 1; },
+);
+assert.equal(alert.buttons[0].enabled, true);
+assert.equal(alert.buttons[1].enabled, false);
+assert.equal(alert.buttons[2].enabled, false);
+assert.equal(alert.buttons[2].defaultFocus, false);
+
+// Direct invocation and Return while empty must do nothing and keep editor open.
+alert.buttons[2].action();
+alert.submitInput({ keepEditableState: () => { keptOpen += 1; } });
+assert.deepEqual(picked, []);
+assert.equal(closed, 0);
+assert.equal(keptOpen, 1);
+
+// Typing re-enables non-cancel buttons, forwards value to onChange, and Return chooses LAST default ("Save").
+alert.updateInput('Beach');
+assert.deepEqual(observedText, ['Beach']);
+assert.equal(alert.buttons[1].enabled, true);
+assert.equal(alert.buttons[2].enabled, true);
+assert.equal(alert.buttonStates[2].enabled, true);
+alert.submitInput({ keepEditableState: () => { keptOpen += 1; } });
+assert.deepEqual(picked, ['save']);
+assert.equal(closed, 1);
+assert.equal(keptOpen, 1);
+
+// 3. Alert without input gives defaultFocus to Cancel when only destructive + cancel exist.
+const confirmDelete = new mod.AlertContent(
+  {
+    ui: {},
+    title: 'Delete?',
+    message: 'Cannot undo',
+    autoCancel: true,
+    sheet: false,
+    buttons: [
+      { value: 'Cancel', style: 'cancel', action: () => {} },
+      { value: 'Delete', style: 'destructive', destructive: true, action: () => {} },
+    ],
+    onDidDisappear: () => {},
+  },
+  () => {},
+);
+assert.equal(confirmDelete.buttons[0].defaultFocus, true);
+assert.equal(confirmDelete.buttons[1].defaultFocus, false);
+
+// 4. ActionSheet container background respects forced appearance instead of leaking system color.
+assert.equal(mod.resolveSheetBackground({ appearance: 'dark', sheet: true }), '#ff141418');
+assert.equal(mod.resolveSheetBackground({ appearance: 'light', sheet: true }), '#fff1f3f5');
+assert.deepEqual(mod.resolveSheetBackground({ appearance: 'system', sheet: true }), {
+  resource: 'sys.color.background_secondary',
+});
+
+// 5. Alert keyboard avoidance centers the dialog above the soft keyboard and caps card height.
+const kbAlert = new mod.AlertContent(
+  {
+    ui: { px2vp: (px) => px / 3.25 },
+    title: 'Rename',
+    message: 'Enter a name',
+    autoCancel: true,
+    sheet: false,
+    buttons: [
+      { value: 'Cancel', style: 'cancel', action: () => {} },
+      { value: 'Draft', style: 'default', action: () => {} },
+      { value: 'Save', style: 'default', action: () => {} },
+    ],
+    onDidDisappear: () => {},
+  },
+  () => {},
+);
+assert.equal(kbAlert.keyboard.insetVp, 0);
+assert.equal(kbAlert.keyboard.maxCardHeightVp, 0);
+kbAlert.updateKeyboard({ keyboardHeightPx: 1044, windowHeightPx: 2720, topInsetPx: 124 });
+assert.ok(Math.abs(kbAlert.keyboard.insetVp - 1044 / 3.25) < 0.01);
+assert.ok(Math.abs(kbAlert.keyboard.maxCardHeightVp - ((2720 - 124 - 1044) / 3.25 - 24)) < 0.01);
+kbAlert.updateKeyboard({ keyboardHeightPx: 0, windowHeightPx: 2720, topInsetPx: 124 });
+assert.equal(kbAlert.keyboard.insetVp, 0);
+assert.equal(kbAlert.keyboard.maxCardHeightVp, 0);
+
+// 6. showNativeAlert falls back to KeyboardAvoidMode.DEFAULT when watchKeyboard returns undefined,
+//    and cleans up both watchKeyboard and acquireInputAlert if ComponentContent throws synchronously.
+const showIdx = src.indexOf('export function showNativeAlert(');
+assert.ok(showIdx >= 0, 'showNativeAlert not found');
+const showCode = src.slice(showIdx).replace(/\bexport\s+/g, '');
+
+const KeyboardAvoidMode = { DEFAULT: 0, NONE: 1 };
+const Color = { Transparent: 'transparent' };
+const SheetSize = { FIT_CONTENT: 'fit' };
+let throwInComponentContent = false;
+let disposedViews = 0;
+
+class FakeComponentContent {
+  constructor(_ui, _builder, content) {
+    if (throwInComponentContent) {
+      throw new Error('ComponentContent failed synchronously');
+    }
+    this.content = content;
+  }
+  dispose() {
+    disposedViews += 1;
+  }
+}
+
+const { showNativeAlert } = new Function(
+  'ThemeColorMode',
+  'ButtonRole',
+  'AdvancedDialogV2Button',
+  'ColorMetrics',
+  '$r',
+  'ComponentContent',
+  'wrapBuilder',
+  'nativeAlert',
+  'SheetSize',
+  'KeyboardAvoidMode',
+  'Color',
+  stripTypeScriptTypes(code + '\n' + showCode) + '\nreturn { showNativeAlert };',
+)(
+  { SYSTEM: 0, LIGHT: 1, DARK: 2 },
+  { NORMAL: 0, ERROR: 1 },
+  class AdvancedDialogV2Button {
+    constructor(opts) { Object.assign(this, opts); }
+  },
+  { numeric: (v) => ({ numeric: v }) },
+  (name) => ({ resource: name }),
+  FakeComponentContent,
+  (b) => b,
+  () => {},
+  SheetSize,
+  KeyboardAvoidMode,
+  Color,
+);
+
+// Also verify HostSession.watchAlertKeyboard returns undefined when keyboardHeightChange throws.
+const hostSrc = fs.readFileSync(path.join(process.cwd(), 'arkts/src/main/ets/core/NshHost.ets'), 'utf8');
+const watchStart = hostSrc.indexOf('  private watchAlertKeyboard(');
+const watchEnd = hostSrc.indexOf('  private readonly onWindowStageEvent', watchStart);
+assert.ok(watchStart >= 0 && watchEnd > watchStart, 'watchAlertKeyboard not found');
+const watchMethod = hostSrc.slice(watchStart, watchEnd).replace('private watchAlertKeyboard', 'watchAlertKeyboard');
+const WatchHost = new Function(
+  'window',
+  'safeAvoidArea',
+  'readWindowSize',
+  stripTypeScriptTypes('class WatchHost {\n  closed = false;\n  constructor(mainWindow) { this.mainWindow = mainWindow; }\n' + watchMethod + '\n}') + '\nreturn WatchHost;',
+)(
+  { AvoidAreaType: { TYPE_KEYBOARD: 3, TYPE_SYSTEM: 0 } },
+  () => ({ bottomRect: { height: 100 }, topRect: { height: 40 } }),
+  () => ({ width: 1000, height: 2000 }),
+);
+
+let keyboardMetricsSeen = 0;
+const brokenWatchHost = new WatchHost({
+  on(event) {
+    if (event === 'keyboardHeightChange') {
+      throw new Error('listener registration failed');
+    }
+  },
+  off() {},
+});
+const brokenUnwatch = brokenWatchHost.watchAlertKeyboard(() => { keyboardMetricsSeen += 1; });
+assert.equal(brokenUnwatch, undefined);
+assert.equal(keyboardMetricsSeen, 0);
+
+// (a) When watchKeyboard returns undefined, showNativeAlert uses KeyboardAvoidMode.DEFAULT.
+let openDialogOpts = null;
+let didDisappearCount = 0;
+showNativeAlert({
+  ui: {
+    getPromptAction: () => ({
+      openCustomDialog: (_view, opts) => {
+        openDialogOpts = opts;
+        return Promise.resolve();
+      },
+      closeCustomDialog: () => Promise.resolve(),
+    }),
+  },
+  title: 'Info',
+  message: 'Body',
+  autoCancel: true,
+  sheet: false,
+  watchKeyboard: () => undefined,
+  onDidDisappear: () => { didDisappearCount += 1; },
+});
+assert.equal(openDialogOpts.keyboardAvoidMode, KeyboardAvoidMode.DEFAULT);
+
+// (b) When ComponentContent throws synchronously, acquireInputAlert is NOT called (so an active
+//     custom editor's IME is never detached), watchKeyboard cleans up, and onDidDisappear fires once.
+let unwatchCalls = 0;
+let acquireCalls = 0;
+let alertGuardActive = false;
+let releaseCalls = 0;
+didDisappearCount = 0;
+throwInComponentContent = true;
+const origErr = console.error;
+console.error = () => {};
+try {
+  showNativeAlert({
+    ui: {
+      getPromptAction: () => ({
+        openCustomDialog: () => Promise.resolve(),
+        closeCustomDialog: () => Promise.resolve(),
+      }),
+    },
+    title: 'Rename',
+    message: '',
+    autoCancel: false,
+    sheet: false,
+    input: { text: 'a', selectAll: false, required: false, onChange: () => {} },
+    watchKeyboard: () => () => { unwatchCalls += 1; },
+    acquireInputAlert: () => {
+      acquireCalls += 1;
+      alertGuardActive = true;
+      return () => {
+        alertGuardActive = false;
+        releaseCalls += 1;
+      };
+    },
+    onDidDisappear: () => { didDisappearCount += 1; },
+  });
+} finally {
+  console.error = origErr;
+  throwInComponentContent = false;
+}
+assert.equal(unwatchCalls, 1, 'watchKeyboard cleanup must run on sync throw');
+assert.equal(acquireCalls, 0, 'acquireInputAlert must not run before ComponentContent succeeds');
+assert.equal(alertGuardActive, false);
+assert.equal(releaseCalls, 0);
+assert.equal(didDisappearCount, 1, 'onDidDisappear must fire once on sync throw');
+assert.equal(disposedViews, 0);
+
+// (b2) When openCustomDialog throws synchronously AFTER ComponentContent & acquireInputAlert,
+//      watchKeyboard, acquireInputAlert release, view.dispose(), and onDidDisappear all run once.
+unwatchCalls = 0;
+acquireCalls = 0;
+releaseCalls = 0;
+didDisappearCount = 0;
+disposedViews = 0;
+console.error = () => {};
+try {
+  showNativeAlert({
+    ui: {
+      getPromptAction: () => ({
+        openCustomDialog: () => { throw new Error('openCustomDialog failed synchronously'); },
+        closeCustomDialog: () => Promise.resolve(),
+      }),
+    },
+    title: 'Rename',
+    message: '',
+    autoCancel: false,
+    sheet: false,
+    input: { text: 'a', selectAll: false, required: false, onChange: () => {} },
+    watchKeyboard: () => () => { unwatchCalls += 1; },
+    acquireInputAlert: () => {
+      acquireCalls += 1;
+      alertGuardActive = true;
+      return () => {
+        alertGuardActive = false;
+        releaseCalls += 1;
+      };
+    },
+    onDidDisappear: () => { didDisappearCount += 1; },
+  });
+} finally {
+  console.error = origErr;
+}
+assert.equal(unwatchCalls, 1);
+assert.equal(acquireCalls, 1);
+assert.equal(alertGuardActive, false);
+assert.equal(releaseCalls, 1);
+assert.equal(disposedViews, 1);
+assert.equal(didDisappearCount, 1);
+
+// (c) Deferred button action:
+//     1) If closeCustomDialog rejects when clicking Delete, Delete must NOT run and closing resets to false.
+//     2) Clicking a second button while closeCustomDialog is still in flight (closing===true)
+//        must NOT overwrite the first button's pendingAction.
+(async () => {
+  let capturedView = null;
+  let capturedOpts = null;
+  let closeAttempt = 0;
+  let resolveInFlightClose = null;
+  const order = [];
+  const origErr2 = console.error;
+  console.error = () => {};
+  try {
+    showNativeAlert({
+      ui: {
+        getPromptAction: () => ({
+          openCustomDialog: (v, opts) => {
+            capturedView = v;
+            capturedOpts = opts;
+            return Promise.resolve();
+          },
+          closeCustomDialog: () => {
+            closeAttempt += 1;
+            if (closeAttempt === 1) {
+              return Promise.reject(new Error('transient close failure'));
+            }
+            return new Promise((resolve) => {
+              resolveInFlightClose = () => {
+                capturedOpts.onDidDisappear();
+                resolve();
+              };
+            });
+          },
+        }),
+      },
+      title: 'Delete item?',
+      message: 'Cannot undo',
+      autoCancel: false,
+      sheet: false,
+      buttons: [
+        { value: 'Cancel', style: 'cancel', action: () => order.push('cancel') },
+        { value: 'Delete', style: 'destructive', destructive: true, action: () => order.push('delete') },
+      ],
+      onDidDisappear: () => order.push('disappear'),
+    });
+    await Promise.resolve();
+    // Click Delete -> closeCustomDialog rejects; Delete must NOT have fired.
+    capturedView.content.buttons[1].action();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(order, [], 'Delete action must not run when dismissal rejects');
+    // autoCancel=false must still block backdrop dismissal after failed close.
+    let backdropDismissed = false;
+    capturedOpts.onWillDismiss({ dismiss: () => { backdropDismissed = true; } });
+    assert.equal(backdropDismissed, false, 'closing must reset to false after failed close');
+    // Click Cancel (starts in-flight dismissal), then click Delete while closing===true:
+    // the second click must be ignored so Cancel (not Delete) runs onDidDisappear.
+    capturedView.content.buttons[0].action();
+    capturedView.content.buttons[1].action();
+    assert.equal(closeAttempt, 2, 'second click during in-flight close must not re-invoke close');
+    resolveInFlightClose();
+    await Promise.resolve();
+    assert.deepEqual(order, ['cancel', 'disappear']);
+
+    // (d) Automatic backdrop/system dismissal (onWillDismiss with autoCancel: true) locks out
+    //     any racing button click between onWillDismiss and onDidDisappear.
+    order.length = 0;
+    let dismissCloseCalls = 0;
+    let autoDismissView = null;
+    let autoDismissOpts = null;
+    showNativeAlert({
+      ui: {
+        getPromptAction: () => ({
+          openCustomDialog: (v, opts) => {
+            autoDismissView = v;
+            autoDismissOpts = opts;
+            return Promise.resolve();
+          },
+          closeCustomDialog: () => {
+            dismissCloseCalls += 1;
+            return Promise.resolve();
+          },
+        }),
+      },
+      title: 'Delete item?',
+      message: 'Tap outside to dismiss',
+      autoCancel: true,
+      sheet: false,
+      buttons: [
+        { value: 'Delete', style: 'destructive', destructive: true, action: () => order.push('delete') },
+      ],
+      onDidDisappear: () => order.push('disappear'),
+    });
+    await Promise.resolve();
+    let dismissedByBackdrop = 0;
+    autoDismissOpts.onWillDismiss({ dismiss: () => { dismissedByBackdrop += 1; } });
+    // Consecutive onWillDismiss callback must be idempotent (never call event.dismiss() twice).
+    autoDismissOpts.onWillDismiss({ dismiss: () => { dismissedByBackdrop += 1; } });
+    assert.equal(dismissedByBackdrop, 1);
+    // Racing click on Delete while dismissal is already underway must be ignored!
+    autoDismissView.content.buttons[0].action();
+    assert.equal(dismissCloseCalls, 0, 'must not call closeCustomDialog once dismissing===true');
+    autoDismissOpts.onWillDisappear();
+    autoDismissOpts.onDidDisappear();
+    assert.deepEqual(order, ['disappear'], 'racing Delete click during backdrop dismissal must not fire');
+
+    // (e) Real HarmonyOS 7.0 (API 26) DialogV2 callback order:
+    //     Clicking an AdvancedDialogV2Button fires onWillDisappear() BEFORE invoking button.action(),
+    //     followed by onDidDisappear(). item.action MUST still run before onDidDisappear (while a
+    //     second click is ignored, and an external closer still cancels any late button click).
+    order.length = 0;
+    let dv2CloseCalls = 0;
+    let dv2View = null;
+    let dv2Opts = null;
+    showNativeAlert({
+      ui: {
+        getPromptAction: () => ({
+          openCustomDialog: (v, opts) => {
+            dv2View = v;
+            dv2Opts = opts;
+            return Promise.resolve();
+          },
+          closeCustomDialog: () => {
+            dv2CloseCalls += 1;
+            return Promise.resolve();
+          },
+        }),
+      },
+      title: 'Confirm',
+      message: 'Proceed?',
+      autoCancel: true,
+      sheet: false,
+      buttons: [
+        { value: 'Cancel', style: 'cancel', action: () => order.push('cancel') },
+        { value: 'OK', style: 'default', action: () => order.push('ok') },
+      ],
+      onDidDisappear: () => order.push('disappear'),
+    });
+    await Promise.resolve();
+    dv2Opts.onWillDisappear();
+    dv2View.content.buttons[1].action();
+    dv2View.content.buttons[0].action();
+    assert.equal(dv2CloseCalls, 0, 'closeCustomDialog must be skipped when DialogV2 is already dismissing');
+    dv2Opts.onDidDisappear();
+    assert.deepEqual(order, ['ok', 'disappear']);
+
+    // External close returned by showNativeAlert cancels any late button tap.
+    order.length = 0;
+    let extView = null;
+    let extOpts = null;
+    const closeExternally = showNativeAlert({
+      ui: {
+        getPromptAction: () => ({
+          openCustomDialog: (v, opts) => {
+            extView = v;
+            extOpts = opts;
+            return Promise.resolve();
+          },
+          closeCustomDialog: () => Promise.resolve(),
+        }),
+      },
+      title: 'External',
+      message: 'Closing programmatically',
+      autoCancel: true,
+      sheet: false,
+      buttons: [
+        { value: 'OK', style: 'default', action: () => order.push('ok') },
+      ],
+      onDidDisappear: () => order.push('disappear'),
+    });
+    await Promise.resolve();
+    closeExternally();
+    extView.content.buttons[0].action();
+    extOpts.onWillDisappear();
+    extOpts.onDidDisappear();
+    assert.deepEqual(order, ['disappear']);
+  } finally {
+    console.error = origErr2;
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#,
+        );
+    }
+
+    #[test]
     fn arkts_picker_webview_and_entry_ability_contracts() {
         run_node_script(
             "ArkTS picker, webview, and EntryAbility contracts",
@@ -1351,14 +2411,14 @@ function sliceBetween(src, from, until) {
     assert.equal(pickerApi.activeBatchDirs.size, 0);
     assert.equal(openFds.size, 0);
 
-    // (g) Mobile files/both mode: never uses MIXED, returns own sandbox directly, stages external
+    // (g) Mobile files mode: uses FILE selectMode, returns own sandbox directly, stages external
     //     and cross-app URIs into sandbox cache without leaking own sandbox path for other bundle.
     selectedUris = [
       'file://com.example.app' + ownFile,
       'file://docs/storage/Users/currentUser/Music/MyAlbum/01%20song.mp3',
       'file://com.other.app' + ownFile,
     ];
-    const mobileFiles = await pickerApi.openFileDialog(ctx, undefined, 'both', ['Audio|.mp3']);
+    const mobileFiles = await pickerApi.openFileDialog(ctx, 500, 'files', ['Audio|.mp3']);
     assert.equal(lastSelectOptions.selectMode, 0);
     assert.equal(lastSelectOptions.maxSelectNumber, 500);
     assert.deepEqual(lastSelectOptions.fileSuffixFilters, ['Audio|.mp3']);
@@ -1388,13 +2448,13 @@ function sliceBetween(src, from, until) {
       'file://docs' + extTrack1,
       'file://media/Audio/42/virtual.flac',
     ];
-    const desktopMixed = await pickerApi.openFileDialog(ctx, 10, 'both', ['.mp3,.flac']);
-    assert.equal(lastSelectOptions.selectMode, 2);
+    const desktopFiles = await pickerApi.openFileDialog(ctx, 10, 'files', ['.mp3,.flac']);
+    assert.equal(lastSelectOptions.selectMode, 0);
     assert.equal(lastSelectOptions.maxSelectNumber, 10);
-    assert.equal(desktopMixed.length, 2);
-    assert.equal(desktopMixed[0], extTrack1);
-    assert.ok(desktopMixed[1].startsWith(path.join(sandboxCache, 'nsh-picked')));
-    assert.equal(fs.readFileSync(desktopMixed[1], 'utf8'), 'track-two-bytes');
+    assert.equal(desktopFiles.length, 2);
+    assert.equal(desktopFiles[0], extTrack1);
+    assert.ok(desktopFiles[1].startsWith(path.join(sandboxCache, 'nsh-picked')));
+    assert.equal(fs.readFileSync(desktopFiles[1], 'utf8'), 'track-two-bytes');
     assert.equal(openFds.size, 0);
 
     // Unreadable desktop URI must throw instead of returning an unusable decodedPath.

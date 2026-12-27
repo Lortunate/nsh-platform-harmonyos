@@ -547,6 +547,8 @@ export declare function nshCloseSession(sessionId: number): void
 
 export declare function nshCreateSession(init: HostInit, platformWindowId: number, resourceManager: object, applyBatch: (batch: Batch) => void, onCommand: (command: HostCommand) => void, tabBar: (context: TabBarContext) => object, frameFactory: (callbacks: { frame(timestamp: number): boolean }) => (request: object) => void, queryWindowDisplayId?: (platformWindowId: number) => number | undefined): number
 
+export declare function nshCustomImeEvent(sessionId: number, token: number, nodeId: number, kind: string, text: string, count: number): void
+
 export declare function nshDesktopEvent(sessionId: number, kind: string, payload: string): void
 
 export declare function nshEditorEvent(targetId: number, event: EditorEvent): EditorReceipt
@@ -560,8 +562,6 @@ export declare function nshEditorPlanReplace(targetId: number, previous: string,
 export declare function nshMemoryPressure(sessionId: number, level: number): void
 
 export declare function nshOpenUrlResult(sessionId: number, openId: number, opened: boolean): void
-
-export declare function nshPickFolderResult(sessionId: number, pickId: number, path?: string | undefined | null): void
 
 export declare function nshPickImagesResult(sessionId: number, pickId: number, files: Array<PickedDescriptor>): void
 

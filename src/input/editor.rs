@@ -428,7 +428,11 @@ impl Input {
             "composition" => {
                 let composing = !event.text.is_empty();
                 if let Some(route) = owner.dispatcher.upgrade() {
-                    route.keyboard.lock().unwrap().composing = composing;
+                    route
+                        .keyboard
+                        .lock()
+                        .unwrap()
+                        .set_native_composing(owner.id, composing);
                 }
                 if !self.is_ime_cursor_sink() {
                     let shown = composing.then(|| {
@@ -493,7 +497,7 @@ impl Input {
                 if !self.state.borrow_mut().focus(true) {
                     return Ok(());
                 }
-                owner.clear_text_selection()?;
+                owner.clear_visible_text_selection()?;
                 owner.emit(EventKind::Focus, EventPayload::None);
             }
             "press" => {
@@ -511,7 +515,9 @@ impl Input {
             }
             "blur" => {
                 let had_composing = if let Some(route) = owner.dispatcher.upgrade() {
-                    std::mem::replace(&mut route.keyboard.lock().unwrap().composing, false)
+                    let mut keyboard = route.keyboard.lock().unwrap();
+                    keyboard.custom_ime_attach_failed = None;
+                    keyboard.set_native_composing(owner.id, false)
                 } else {
                     false
                 };
@@ -566,6 +572,9 @@ impl Input {
                     || event.text == "Enter"
                     || event.text.chars().count() == 1 =>
             {
+                owner
+                    .control
+                    .set_input_modality(nsh_core::platform::InputModality::Keyboard);
                 self.key(&owner, &event.text)
             }
             "delete-to-doc-start" => {
@@ -863,6 +872,13 @@ impl Input {
                 let _ = self.state.borrow_mut().composition(false);
                 if let Some(owner) = self.owner.upgrade() {
                     owner.control.input_composing(owner.id, None);
+                    if let Some(route) = owner.dispatcher.upgrade() {
+                        route
+                            .keyboard
+                            .lock()
+                            .unwrap()
+                            .set_native_composing(owner.id, false);
+                    }
                 }
                 // SDK lifecycle cleanup retires its borrowed edge before releasing its BuilderNode.
                 // Keep this target until that cleanup or a later replacement batch acknowledges it.
@@ -870,7 +886,7 @@ impl Input {
                     && let Some(owner) = self.owner.upgrade()
                 {
                     if let Some(route) = owner.dispatcher.upgrade() {
-                        route.keyboard.lock().unwrap().composing = false;
+                        route.keyboard.lock().unwrap().custom_ime_attach_failed = None;
                     }
                     owner.emit(EventKind::Blur, EventPayload::None);
                 }
@@ -932,6 +948,13 @@ impl Input {
         }
     }
     pub(crate) fn focus(&self, focused: bool) -> Result<()> {
+        if !focused
+            && self.state.borrow().is_focused()
+            && let Some(owner) = self.owner.upgrade()
+            && let Some(route) = owner.dispatcher.upgrade()
+        {
+            route.keyboard.lock().unwrap().custom_ime_attach_failed = None;
+        }
         self.command(if focused { "focus" } else { "blur" }, 0, 0);
         Ok(())
     }
@@ -953,7 +976,11 @@ impl Input {
             && let Some(target_id) = self.target_id()
         {
             if let Some(route) = owner.dispatcher.upgrade() {
-                route.keyboard.lock().unwrap().composing = false;
+                route
+                    .keyboard
+                    .lock()
+                    .unwrap()
+                    .set_native_composing(owner.id, false);
             }
             owner.control.input_composing(owner.id, None);
             if self.state.borrow_mut().composition(false) {
@@ -1083,13 +1110,20 @@ impl Input {
         let _ = self.state.borrow_mut().composition(false);
         if let Some(owner) = self.owner.upgrade() {
             if let Some(route) = owner.dispatcher.upgrade() {
-                route.keyboard.lock().unwrap().composing = false;
+                route
+                    .keyboard
+                    .lock()
+                    .unwrap()
+                    .set_native_composing(owner.id, false);
             }
             // The pending batch retains the old target until SDK retirement is acknowledged.
             if let Some(old) = self.target.borrow_mut().take() {
                 owner.editor_remove(old);
             }
             if self.state.borrow_mut().focus(false) {
+                if let Some(route) = owner.dispatcher.upgrade() {
+                    route.keyboard.lock().unwrap().custom_ime_attach_failed = None;
+                }
                 owner.emit(EventKind::Blur, EventPayload::None);
             }
         }

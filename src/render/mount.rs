@@ -566,6 +566,30 @@ impl Mounter {
     pub(crate) fn dismiss_keyboard(&self) -> Result<()> {
         self.node(nsh_core::ROOT_ID)?.dismiss_keyboard()
     }
+    pub(crate) fn sync_custom_ime(&self) {
+        if let Ok(root) = self.node(nsh_core::ROOT_ID) {
+            root.sync_custom_ime();
+        }
+    }
+    pub(crate) fn retry_custom_ime(&self) {
+        if let Ok(root) = self.node(nsh_core::ROOT_ID) {
+            root.clear_custom_ime_attach_failed();
+            root.sync_custom_ime();
+        }
+    }
+    pub(crate) fn cancel_custom_ime(&self) {
+        if let Ok(root) = self.node(nsh_core::ROOT_ID) {
+            root.cancel_custom_ime();
+        } else if let Some(route) = self.dispatcher.upgrade() {
+            let surface_id = crate::app::session::dispatcher_surface_id(&route);
+            self.host.sync_custom_ime_detach(surface_id, false);
+        }
+    }
+    pub(crate) fn handle_custom_ime(&self, event: crate::app::session::CustomImeEvent) {
+        if let Ok(root) = self.node(nsh_core::ROOT_ID) {
+            root.handle_custom_ime(event);
+        }
+    }
     fn back_fallback(&mut self) -> Result<()> {
         self.route_back(false)
     }
@@ -1857,6 +1881,17 @@ impl Mounter {
                     let became_focused = modal.on_sub_window_state(state)?;
                     if became_focused {
                         self.request_desktop_focus_for(window_id);
+                        if let Some(route) = self.dispatcher.upgrade()
+                            && self.node(nsh_core::ROOT_ID).is_ok_and(|root| {
+                                crate::input::keyboard::is_surface_custom_ime_active(root, &route)
+                            })
+                        {
+                            let surface_id = crate::app::session::dispatcher_surface_id(&route);
+                            self.host.claim_custom_ime_surface(surface_id, &route);
+                        }
+                        self.retry_custom_ime();
+                    } else {
+                        self.sync_custom_ime();
                     }
                 }
             }
@@ -2127,7 +2162,7 @@ impl Mounter {
                         target.selection_select_all_target(true)?;
                         return Ok(());
                     }
-                    let focused_input = self
+                    let candidate_input = self
                         .dispatcher
                         .upgrade()
                         .and_then(|route| route.keyboard.lock().unwrap().input)
@@ -2136,21 +2171,30 @@ impl Mounter {
                             self.node(input_id)
                                 .is_ok_and(|n| n.visible_in_tree() && n.input.borrow().is_some())
                         });
-                    let focus_node = self
+                    let candidate_focus = self
                         .key_focus
                         .borrow()
                         .upgrade()
                         .filter(|n| n.visible_in_tree())
                         .or_else(|| saved_focus.upgrade().filter(|n| n.visible_in_tree()));
-                    let active_window = self
-                        .focused_desktop_modal()
-                        .and_then(|m| m.node_id())
-                        .or_else(|| focus_node.as_ref().map(|n| n.key_window_id()))
-                        .or_else(|| {
-                            focused_input
-                                .and_then(|id| self.node(id).ok().map(|n| n.key_window_id()))
-                        })
-                        .unwrap_or(nsh_core::ROOT_ID);
+                    let context_target_window = edit_target
+                        .or(selection_target)
+                        .and_then(|id| self.node(id).ok().map(|n| n.key_window_id()));
+                    let focused_subwindow = self.focused_desktop_modal().and_then(|m| m.node_id());
+                    let main_window_focused =
+                        self.platform.get().window_state.is_some_and(|s| s.focused);
+                    let (active_window, focus_in_window, input_in_window) =
+                        crate::text::selection::state::resolve_desktop_menu_window(
+                            context_target_window,
+                            focused_subwindow,
+                            main_window_focused,
+                            candidate_focus.as_ref().map(|n| n.key_window_id()),
+                            candidate_input
+                                .and_then(|id| self.node(id).ok().map(|n| n.key_window_id())),
+                            self.desktop.hosted_main_window,
+                        );
+                    let focus_node = focus_in_window.then_some(candidate_focus).flatten();
+                    let focused_input = input_in_window.then_some(candidate_input).flatten();
                     // Try the focused view's Keymap bindings for this role's standard
                     // shortcut first (#4185), so focused canvas/custom views (DataTable,
                     // Editor, DiffView, Terminal) handle menu-bar Edit commands identically
@@ -2177,7 +2221,8 @@ impl Mounter {
                                             | ViewKind::WebView
                                             | ViewKind::Native
                                             | ViewKind::Video
-                                    )
+                                    ) || (!node.accessibility_state.spec.borrow().state.disabled
+                                        && node.interaction.mask().contains(EventKind::TextInput))
                                 }));
                         let control = !editing
                             && !covered
@@ -2228,13 +2273,22 @@ impl Mounter {
                         }
                     }
                     if matches!(role, MenuRole::Copy | MenuRole::SelectAll) {
+                        let selection_window = selection_target
+                            .and_then(|id| self.node(id).ok().map(|n| n.key_window_id()))
+                            .unwrap_or(active_window);
                         let selected = self
                             .selected_text
                             .borrow()
                             .as_ref()
                             .and_then(std::rc::Weak::upgrade);
                         if let Some(node) = selected
-                            && node.has_selection()
+                            && crate::text::selection::state::selection_matches_window(
+                                node.visible_in_tree(),
+                                node.has_selection(),
+                                node.key_window_id(),
+                                selection_window,
+                                self.desktop.hosted_main_window,
+                            )
                         {
                             let cmd = if role == MenuRole::Copy {
                                 crate::text::selection::controller::Command::Copy
@@ -2290,6 +2344,29 @@ impl Mounter {
                                 return Ok(());
                             }
                             _ => {}
+                        }
+                    }
+                    if role == MenuRole::SelectAll {
+                        let selection_window = selection_target
+                            .and_then(|id| self.node(id).ok().map(|n| n.key_window_id()))
+                            .unwrap_or(active_window);
+                        if let Some(anchor_id) = self
+                            .dispatcher
+                            .upgrade()
+                            .and_then(|r| r.keyboard.lock().unwrap().selection_anchor)
+                            && let Ok(anchor_node) = self.node(anchor_id)
+                            && crate::text::selection::state::selection_matches_window(
+                                anchor_node.visible_in_tree(),
+                                anchor_node.has_selection_anchor(),
+                                anchor_node.key_window_id(),
+                                selection_window,
+                                self.desktop.hosted_main_window,
+                            )
+                        {
+                            anchor_node.selection_command(
+                                crate::text::selection::controller::Command::SelectAll,
+                            )?;
+                            return Ok(());
                         }
                     }
                 }
@@ -2354,15 +2431,21 @@ impl Mounter {
             return;
         }
         if stale_other_window_focus && let Some(route) = self.dispatcher.upgrade() {
-            let input_cleared = {
+            let prev_input = {
                 let mut keyboard = route.keyboard.lock().unwrap();
-                let had_input = keyboard.input.is_some();
+                let prev_input = keyboard.input.take();
+                keyboard.native_composing = None;
                 keyboard.focused = None;
-                keyboard.input = None;
-                keyboard.composing = false;
-                had_input
+                keyboard.sync_composing();
+                prev_input
             };
-            if input_cleared {
+            if let Some(input_id) = prev_input
+                && let Ok(node) = self.node(input_id)
+                && let Some(input) = node.input.borrow().as_ref()
+            {
+                let _ = input.focus(false);
+            }
+            if prev_input.is_some() {
                 route.send(crate::app::runtime::Message::InputFocusChanged);
             }
         }
@@ -2391,12 +2474,21 @@ impl Mounter {
         }
         self.desktop.selection_menu_target = Some(target_id);
         self.desktop.edit_menu_target = None;
+        let target_window = target.key_window_id();
         let has_selection = self
             .selected_text
             .borrow()
             .as_ref()
             .and_then(std::rc::Weak::upgrade)
-            .is_some_and(|node| node.has_selection());
+            .is_some_and(|node| {
+                crate::text::selection::state::selection_matches_window(
+                    node.visible_in_tree(),
+                    node.has_selection(),
+                    node.key_window_id(),
+                    target_window,
+                    self.desktop.hosted_main_window,
+                )
+            });
         let mut items = Vec::new();
         if has_selection {
             items.push(WireMenuItem {
@@ -2760,8 +2852,24 @@ impl Mounter {
                 .borrow()
                 .as_ref()
                 .is_some_and(|scene| scene.is_ancestor_of_active_root(node));
+        let was_scaled = node.parent_content_scale().is_some();
         node.parent.set(None);
         *node.parent_node.borrow_mut() = std::rc::Weak::new();
+        if retain {
+            let selected = self
+                .selected_text
+                .borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade);
+            if let Some(selected) = selected
+                && !selected.visible_in_tree()
+            {
+                Self::attribute(selected.selection_refresh());
+            }
+        }
+        if was_scaled && !retain {
+            Self::attribute(node.refresh_content_transform());
+        }
         self.shaders.invalidate_visibility();
         if scene_affected {
             node.invalidate_scene();
@@ -2939,6 +3047,7 @@ impl Mounter {
     fn deferred_node(item: &MountItem) -> Option<NodeId> {
         match item {
             MountItem::ViewStyle { id, .. }
+            | MountItem::FrameContent { id, .. }
             | MountItem::Frame { id, .. }
             | MountItem::Text { id, .. }
             | MountItem::ScreenConfig { id, .. }
@@ -3059,9 +3168,11 @@ impl Mounter {
         }
         // Each frame uses the most recent marker. Batch-local state also keeps
         // an unclosed scope from leaking into a later commit or deferred replay.
+        let mut frame_content = None;
         let mut nav_shader_configured = false;
         let mut batch_created_ids: Vec<NodeId> = Vec::new();
         let mut stale_values: Vec<NodeId> = Vec::new();
+        let mut deferred_custom_focus: Option<NodeId> = None;
         self.batches += 1;
         let items = batch.items.len();
         let mut queue: std::collections::VecDeque<MountItem> = batch.items.into();
@@ -3264,6 +3375,9 @@ impl Mounter {
                         parent.accessibility_state.changed(parent);
                         node.parent.set(Some(parent.id));
                         *node.parent_node.borrow_mut() = Rc::downgrade(parent);
+                        if node.parent_content_scale().is_some() {
+                            Self::attribute(node.refresh_content_transform());
+                        }
                         Self::attribute(node.sync_culled_subtree(parent.in_culled_subtree.get()));
                         node.invalidate_composites();
                         if parent.scene_active()
@@ -3340,6 +3454,9 @@ impl Mounter {
                         }
                     }
                     MountItem::Delete { id } => {
+                        if deferred_custom_focus == Some(id) {
+                            deferred_custom_focus = None;
+                        }
                         self.uncreated_scroll_content.remove(&id);
                         if motion.note_deleted(id) {
                             if let Some(modal) = self.node(id)?.modal.borrow().as_ref() {
@@ -3357,14 +3474,23 @@ impl Mounter {
                             self.delete(id, &preserved)?;
                         }
                     }
+                    MountItem::FrameContent { id, resize, size } => {
+                        frame_content = Some((id, (resize, size)));
+                    }
                     MountItem::Frame { id, frame } => {
+                        let content = frame_content
+                            .take_if(|(owner, _)| *owner == id)
+                            .map(|(_, content)| content);
                         if motion.is_created_in_batch(id) || !self.frozen(id) {
                             let mut rect: Rect = frame.into();
                             if id == nsh_core::ROOT_ID {
                                 rect.y += self.desktop.menu_bar_inset.get();
                             }
-                            self.node(id)?
-                                .animated_frame(rect, motion.frame_animation(id))?;
+                            self.node(id)?.animated_frame(
+                                rect,
+                                motion.frame_animation(id),
+                                content,
+                            )?;
                         }
                     }
                     MountItem::LayoutAnimation(animation) => motion.set_layout(animation),
@@ -3476,9 +3602,13 @@ impl Mounter {
                             self.shaders.set(self.node(id)?, layer)?;
                         }
                     }
-                    MountItem::ShaderTransition { id, duration } => {
+                    MountItem::ShaderTransition {
+                        id,
+                        duration,
+                        reverse,
+                    } => {
                         if motion.is_created_in_batch(id) || !self.frozen(id) {
-                            self.shaders.transition(id, duration);
+                            self.shaders.transition(id, duration, reverse);
                         }
                     }
                     // Core content changes invalidate enclosing shader pictures.
@@ -3747,6 +3877,7 @@ impl Mounter {
                             }
                         }
                         Command::Blur if id == nsh_core::ROOT_ID => {
+                            deferred_custom_focus = None;
                             for node in self.nodes.values() {
                                 if let Some(input) = node.input.borrow().as_ref() {
                                     input.focus(false)?;
@@ -3756,20 +3887,41 @@ impl Mounter {
                                 }
                             }
                             if let Some(focused) = self.key_focus.borrow().upgrade() {
-                                focused.interaction.command_focus(&focused, false)?;
+                                let _ = focused.interaction.command_focus(&focused, false)?;
                             }
                         }
-                        Command::Focus | Command::Blur => {
+                        Command::Focus | Command::FocusInPlace | Command::Blur => {
+                            let want_focus = !matches!(command, Command::Blur);
                             if let Some(web) = self.node(id)?.web.borrow().as_ref() {
+                                if want_focus {
+                                    deferred_custom_focus = None;
+                                }
                                 web.command(command)?;
                             } else if let Some(input) = self.node(id)?.input.borrow().as_ref() {
-                                input.focus(matches!(command, Command::Focus))?;
+                                if want_focus {
+                                    deferred_custom_focus = None;
+                                }
+                                input.focus(want_focus)?;
                             } else {
                                 let node = self.node(id)?.clone();
-                                node.interaction
-                                    .command_focus(&node, matches!(command, Command::Focus))?;
+                                if want_focus {
+                                    deferred_custom_focus = None;
+                                    if node.interaction.command_focus(&node, true)? {
+                                        node.request_custom_ime_keyboard();
+                                    } else {
+                                        deferred_custom_focus = Some(id);
+                                    }
+                                } else {
+                                    if deferred_custom_focus == Some(id) {
+                                        deferred_custom_focus = None;
+                                    }
+                                    let _ = node.interaction.command_focus(&node, false)?;
+                                }
                             }
                         }
+                        // TextInputController cannot hit-test a point. Keep the
+                        // native caret placed by the preceding focus, as NSH allows.
+                        Command::SetSelectionAt(_) => {}
                         Command::SetSelection { start, end } => {
                             if !stale_values.contains(&id)
                                 && let Some(input) = self.node(id)?.input.borrow().as_ref()
@@ -3938,7 +4090,10 @@ impl Mounter {
                                 route.send(crate::app::runtime::Message::PerfMonitor(monitor));
                             }
                         }
-                        Command::ScrollToIndex { .. }
+                        // MediaSession is gated by Environment::media_session.
+                        Command::MediaSession(_) => {}
+                        Command::ScrollBy { .. }
+                        | Command::ScrollToIndex { .. }
                         | Command::ScrollToEnd { .. }
                         | Command::Reveal(_)
                         | Command::MeasureScrollPosition { .. }
@@ -4049,6 +4204,15 @@ impl Mounter {
                 Self::attribute(node.flush_deferred_native());
             }
         }
+        if let Some(id) = deferred_custom_focus
+            && let Ok(node) = self.node(id).cloned()
+        {
+            match node.interaction.command_focus(&node, true) {
+                Ok(true) => node.request_custom_ime_keyboard(),
+                Ok(false) => {}
+                Err(err) => Self::attribute(Err(err)),
+            }
+        }
         for node in self.nodes.values() {
             if let Some(scroll) = node.scroll.borrow().as_ref() {
                 Self::attribute(scroll.update_child_culling());
@@ -4060,6 +4224,7 @@ impl Mounter {
             }
         }
         Self::attribute(self.after_mount_batch_keyboard());
+        self.sync_custom_ime();
         Self::attribute(self.shaders.frame().map(|_| ()));
         Self::attribute(self.gpus.frame().map(|_| ()));
         let selected = self
@@ -4394,6 +4559,11 @@ impl Mounter {
     }
 
     pub(crate) fn close(&mut self) -> Result<()> {
+        if let Some(route) = self.dispatcher.upgrade() {
+            let surface_id = crate::app::session::dispatcher_surface_id(&route);
+            self.host.release_custom_ime_surface(surface_id);
+        }
+        self.cancel_custom_ime();
         self.desktop.hosted_main_window = None;
         self.desktop.pending_park_main = false;
         self.desktop.main_window_parked = false;

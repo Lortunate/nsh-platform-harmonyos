@@ -114,6 +114,8 @@ pub(crate) enum Message {
     KeyboardSettled(u64),
     KeyboardBlurSettled(u64),
     InputFocusChanged,
+    CustomIme(crate::app::session::CustomImeEvent),
+    RetryCustomIme,
     ReconcileNavigation,
     FlushScrollLayout(nsh_core::NodeId),
     InputPaste {
@@ -283,6 +285,9 @@ pub(crate) struct Dispatcher {
     /// Keeps mounted status-bar changes hidden during native video fullscreen.
     pub(crate) video_fullscreen: std::sync::atomic::AtomicBool,
     pub(crate) active: std::sync::atomic::AtomicBool,
+    pub(crate) custom_ime_eligible: std::sync::atomic::AtomicBool,
+    pub(crate) main_surface_visible: std::sync::atomic::AtomicBool,
+    pub(crate) surface_attached_and_visible: std::sync::atomic::AtomicBool,
     pub(crate) live: std::sync::atomic::AtomicBool,
     pub(crate) manages_status_bar: bool,
     pub(crate) status_bar_configured: std::sync::atomic::AtomicBool,
@@ -593,8 +598,19 @@ impl State {
                 self.request_frame()?;
             }
             Message::InputFocusChanged => {
-                self.mounter.as_ref().unwrap().keyboard_focus_changed()?;
+                let mounter = self.mounter.as_ref().unwrap();
+                mounter.keyboard_focus_changed()?;
+                mounter.retry_custom_ime();
                 self.request_frame()?;
+            }
+            Message::CustomIme(event) => {
+                self.mounter.as_ref().unwrap().handle_custom_ime(event);
+                self.request_frame()?;
+            }
+            Message::RetryCustomIme => {
+                if let Some(mounter) = self.mounter.as_ref() {
+                    mounter.retry_custom_ime();
+                }
             }
             Message::FlushScrollLayout(id) => {
                 self.mounter.as_ref().unwrap().flush_scroll_layout(id)?
@@ -635,6 +651,10 @@ impl State {
                     .as_mut()
                     .unwrap()
                     .dialog_result(id, index, value)?;
+                if let Some(mounter) = self.mounter.as_ref() {
+                    mounter.retry_custom_ime();
+                    mounter.host.notify_custom_ime_retry();
+                }
             }
             Message::HostEnvironment(changes) => self.update_environment(changes)?,
             Message::HostNetwork(network) => {
@@ -674,8 +694,11 @@ impl State {
                             let lost_focus =
                                 !state.focused && prev_state.is_some_and(|prev| prev.focused);
                             let mode_changed = prev_state.map(|prev| prev.mode) != Some(state.mode);
+                            let visible_changed =
+                                prev_state.map(|prev| prev.visible) != Some(state.visible);
                             if prev_state != Some(state) {
                                 self.environment.window_state = Some(state);
+                                self.sync_custom_ime_eligibility();
                                 let effective = self.effective_environment(self.environment);
                                 self.engine
                                     .as_ref()
@@ -694,8 +717,20 @@ impl State {
                                 && self.laid_out
                                 && let Some(mounter) = &self.mounter
                                 && mounter.batch_count() > 0
+                                && self.dispatcher.upgrade().is_some_and(|route| {
+                                    let surface_id =
+                                        crate::app::session::dispatcher_surface_id(&route);
+                                    mounter.host.can_surface_own_main_window_focus(surface_id)
+                                })
                             {
                                 mounter.request_desktop_focus();
+                            }
+                            if let Some(mounter) = &self.mounter {
+                                if became_focused || (visible_changed && state.visible) {
+                                    mounter.retry_custom_ime();
+                                } else if visible_changed {
+                                    mounter.sync_custom_ime();
+                                }
                             }
                         }
                     }
@@ -921,9 +956,66 @@ impl State {
             && has_visible_surface
             && self.environment.lifecycle != nsh_engine::Lifecycle::Background
     }
+    fn is_main_surface_visible(&self) -> bool {
+        self.engine.is_some()
+            && self.attached
+            && self.visible
+            && self.environment.window_state.is_none_or(|s| s.visible)
+    }
+    fn is_custom_ime_active(&self) -> bool {
+        let has_visible_surface = self.is_main_surface_visible()
+            || self
+                .mounter
+                .as_ref()
+                .is_some_and(Mounter::has_visible_desktop_sub_windows);
+        self.engine.is_some()
+            && self.attached
+            && has_visible_surface
+            && self.environment.lifecycle == nsh_engine::Lifecycle::Active
+    }
+    fn is_surface_attached_and_visible(&self) -> bool {
+        self.engine.is_some() && self.attached && self.visible
+    }
+    fn sync_custom_ime_eligibility(&self) {
+        if let Some(dispatcher) = self.dispatcher.upgrade() {
+            dispatcher.surface_attached_and_visible.store(
+                self.is_surface_attached_and_visible(),
+                std::sync::atomic::Ordering::Release,
+            );
+            dispatcher.main_surface_visible.store(
+                self.is_main_surface_visible(),
+                std::sync::atomic::Ordering::Release,
+            );
+            dispatcher.custom_ime_eligible.store(
+                self.is_custom_ime_active(),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+    }
     fn update_back(&mut self) {
         let active = self.is_active();
+        let main_visible = self.is_main_surface_visible();
+        let custom_ime_active = self.is_custom_ime_active();
         if let Some(dispatcher) = self.dispatcher.upgrade() {
+            dispatcher.surface_attached_and_visible.store(
+                self.is_surface_attached_and_visible(),
+                std::sync::atomic::Ordering::Release,
+            );
+            let was_main_visible = dispatcher
+                .main_surface_visible
+                .swap(main_visible, std::sync::atomic::Ordering::AcqRel);
+            let was_eligible = dispatcher
+                .custom_ime_eligible
+                .swap(custom_ime_active, std::sync::atomic::Ordering::AcqRel);
+            if (was_eligible != custom_ime_active || was_main_visible != main_visible)
+                && let Some(mounter) = &self.mounter
+            {
+                if custom_ime_active {
+                    mounter.sync_custom_ime();
+                } else {
+                    mounter.cancel_custom_ime();
+                }
+            }
             let was_active = dispatcher
                 .active
                 .swap(active, std::sync::atomic::Ordering::AcqRel);
@@ -989,6 +1081,7 @@ impl State {
         let keyboard_shown_or_resized = environment.keyboard_height.0 > 0.0
             && (environment.keyboard_height.0 - self.environment.keyboard_height.0).abs() > 0.5;
         self.environment = environment;
+        self.sync_custom_ime_eligibility();
         let mut updated = Ok(());
         if let Some(mounter) = &self.mounter {
             if idiom_changed {
@@ -997,9 +1090,16 @@ impl State {
             if lifecycle_changed && environment.lifecycle != nsh_engine::Lifecycle::Active {
                 updated = updated.and(mounter.cancel_input());
             }
-            // Lifecycle metadata must reach the compositor even if stopping
-            // an independent input/scroll owner failed.
+            // Lifecycle metadata must reach the compositor and root platform
+            // before custom IME sync/cancel inspects `root.platform.get().lifecycle`.
             updated = updated.and(mounter.environment(effective));
+            if lifecycle_changed {
+                if environment.lifecycle != nsh_engine::Lifecycle::Active {
+                    mounter.cancel_custom_ime();
+                } else {
+                    mounter.retry_custom_ime();
+                }
+            }
         }
         if keyboard_shown_or_resized
             && let Some(generation) = self
@@ -1232,6 +1332,15 @@ impl State {
                 .store(0, std::sync::atomic::Ordering::Release);
             dispatcher
                 .active
+                .store(false, std::sync::atomic::Ordering::Release);
+            dispatcher
+                .custom_ime_eligible
+                .store(false, std::sync::atomic::Ordering::Release);
+            dispatcher
+                .main_surface_visible
+                .store(false, std::sync::atomic::Ordering::Release);
+            dispatcher
+                .surface_attached_and_visible
                 .store(false, std::sync::atomic::Ordering::Release);
             dispatcher
                 .wants_back
@@ -1856,6 +1965,9 @@ impl Runtime {
             active: std::sync::atomic::AtomicBool::new(
                 attached && visible && config.host.is_foreground(),
             ),
+            custom_ime_eligible: std::sync::atomic::AtomicBool::new(false),
+            main_surface_visible: std::sync::atomic::AtomicBool::new(false),
+            surface_attached_and_visible: std::sync::atomic::AtomicBool::new(false),
             manages_status_bar: config.manages_status_bar,
             status_bar_configured: std::sync::atomic::AtomicBool::new(false),
             status_bar: std::sync::Mutex::new(None),
@@ -1994,6 +2106,7 @@ impl Runtime {
         }
         state.borrow_mut().mounter = Some(mounter);
         state.borrow_mut().engine = Some(engine);
+        state.borrow().sync_custom_ime_eligibility();
         if nsh_engine::perf::enabled_by_env() {
             let monitor = Arc::new(nsh_engine::perf::PerfMonitor::new());
             if let Some(engine) = &state.borrow().engine {
@@ -2144,10 +2257,19 @@ impl Runtime {
         }
         let changed = state.attached != attached;
         state.attached = attached;
+        state.sync_custom_ime_eligibility();
+        let custom_ime_active = state.is_custom_ime_active();
         let mut updated = Ok(());
         if let Some(mounter) = &state.mounter {
             if !attached {
+                if let Some(route) = state.dispatcher.upgrade() {
+                    let surface_id = crate::app::session::dispatcher_surface_id(&route);
+                    mounter.host.release_custom_ime_surface(surface_id);
+                }
                 updated = updated.and(mounter.cancel_input().map_err(napi_error));
+            }
+            if !custom_ime_active {
+                mounter.cancel_custom_ime();
             }
             if changed {
                 updated = updated.and(mounter.native_context(attached).map_err(napi_error));
@@ -2160,6 +2282,9 @@ impl Runtime {
                     mounter.request_desktop_focus();
                 }
             }
+            if custom_ime_active {
+                mounter.retry_custom_ime();
+            }
         }
         state.update_back();
         updated
@@ -2170,8 +2295,24 @@ impl Runtime {
             return Ok(());
         }
         state.visible = visible;
-        let updated = if !visible && let Some(mounter) = &state.mounter {
-            mounter.cancel_input().map_err(napi_error)
+        state.sync_custom_ime_eligibility();
+        let custom_ime_active = state.is_custom_ime_active();
+        let updated = if let Some(mounter) = &state.mounter {
+            let res = if !visible {
+                mounter.cancel_input().map_err(napi_error)
+            } else {
+                Ok(())
+            };
+            if !custom_ime_active {
+                if !visible && let Some(route) = state.dispatcher.upgrade() {
+                    let surface_id = crate::app::session::dispatcher_surface_id(&route);
+                    mounter.host.release_custom_ime_surface(surface_id);
+                }
+                mounter.cancel_custom_ime();
+            } else {
+                mounter.retry_custom_ime();
+            }
+            res
         } else {
             Ok(())
         };

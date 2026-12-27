@@ -115,18 +115,162 @@ pub(crate) fn typing_text(
     caps_lock: Option<bool>,
     key_text: Option<&str>,
 ) -> Option<String> {
-    if modifiers.ctrl || modifiers.alt || modifiers.cmd {
+    printable_key_text(key, unicode, modifiers, caps_lock, key_text, false)
+}
+
+/// Resolves printable text for `EventKind::TextInput` on a focused non-native
+/// view. Unlike `typing_text` (`captureKeys="text"`), Space produces `" "`.
+pub(crate) fn text_input_for_key(
+    key: Option<nsh_core::keymap::Key>,
+    unicode: u32,
+    modifiers: nsh_core::keymap::Modifiers,
+    caps_lock: Option<bool>,
+    key_text: Option<&str>,
+) -> Option<String> {
+    printable_key_text(key, unicode, modifiers, caps_lock, key_text, true)
+}
+
+/// Matches a non-modifier key press against a keymap's typed-character bindings
+/// (`on_key_char`), returning `(KeyMatch, text)` only when `Keymap::find_with`
+/// returned [`nsh_core::keymap::KeyMatch::None`], the keymap listens for typed
+/// characters, and the key produces printable non-space text.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn match_typed_keymap(
+    map: &nsh_core::keymap::Keymap,
+    keystroke_match: nsh_core::keymap::KeyMatch,
+    window: nsh_core::NodeId,
+    key: Option<nsh_core::keymap::Key>,
+    unicode: u32,
+    modifiers: nsh_core::keymap::Modifiers,
+    caps_lock: Option<bool>,
+    key_text: Option<&str>,
+    key_focus: nsh_core::keymap::KeyFocus,
+    repeat: bool,
+) -> Option<(nsh_core::keymap::KeyMatch, String)> {
+    if keystroke_match != nsh_core::keymap::KeyMatch::None || !map.takes_typed() {
+        return None;
+    }
+    let text = typing_text(key, unicode, modifiers, caps_lock, key_text)?;
+    let matched = map.find_typed(window, &text, modifiers, key_focus, repeat, false);
+    Some((matched, text))
+}
+
+fn shift_us_ascii_symbol(ch: char) -> char {
+    match ch {
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        '`' => '~',
+        other => other,
+    }
+}
+
+fn reported_printable_char(unicode: u32, key_text: Option<&str>) -> Option<char> {
+    if unicode != 0
+        && let Some(ch) = char::from_u32(unicode)
+        && !ch.is_control()
+    {
+        return Some(ch);
+    }
+    if let Some(text) = key_text
+        && !text.is_empty()
+        && !text.starts_with("KEYCODE_")
+        && !text.chars().any(char::is_control)
+    {
+        let mut chars = text.chars();
+        if let Some(ch) = chars.next()
+            && chars.next().is_none()
+        {
+            return Some(ch);
+        }
+    }
+    None
+}
+
+/// Returns whether a key press produced a character from the keyboard layout's
+/// AltGr (level-3) layer rather than invoking a shortcut chord.
+///
+/// HarmonyOS maps both Alt keys into `alt`, and PC keyboard layouts may report
+/// AltGr as either Right Alt (`AltRight`) or `Ctrl+Alt`. To remain
+/// layout-aware (so Right Alt shortcuts on layouts without an AltGr mapping on
+/// that key still count as shortcuts), AltGr is set only when `cmd` is not
+/// held, either Right Alt or `Ctrl+Alt` is active, the key is not a named
+/// navigation/function key, and the OS reports a printable non-control
+/// character that differs from the key's own unmodified (or Shift-level)
+/// character.
+pub(crate) fn resolve_alt_graph(
+    mapped: Option<nsh_core::keymap::Key>,
+    unicode: u32,
+    key_text: Option<&str>,
+    modifiers: nsh_core::keymap::Modifiers,
+    alt_right: bool,
+) -> bool {
+    if modifiers.cmd || !(alt_right || (modifiers.ctrl && modifiers.alt)) {
+        return false;
+    }
+    let base = match mapped {
+        Some(nsh_core::keymap::Key::Char(ch)) => Some(ch),
+        None => None,
+        Some(_) => return false,
+    };
+    let Some(ch) = reported_printable_char(unicode, key_text) else {
+        return false;
+    };
+    match base {
+        Some(own) if own.is_ascii_alphabetic() => !ch.eq_ignore_ascii_case(&own),
+        Some(own) => ch != own && !(modifiers.shift && ch == shift_us_ascii_symbol(own)),
+        None => true,
+    }
+}
+
+/// Returns whether a key event switches focus modality to keyboard.
+///
+/// Modifier-only presses and shortcut chords (`Modifiers::holds_shortcut()`,
+/// which excludes AltGr text entry) preserve the current focus modality.
+pub(crate) fn switches_to_keyboard_modality(
+    action: i32,
+    is_modifier_key: bool,
+    modifiers: nsh_core::keymap::Modifiers,
+) -> bool {
+    action == 1 && !is_modifier_key && !modifiers.holds_shortcut()
+}
+
+fn printable_key_text(
+    key: Option<nsh_core::keymap::Key>,
+    unicode: u32,
+    modifiers: nsh_core::keymap::Modifiers,
+    caps_lock: Option<bool>,
+    key_text: Option<&str>,
+    allow_space: bool,
+) -> Option<String> {
+    if modifiers.cmd || modifiers.holds_shortcut() {
         return None;
     }
     match key {
-        Some(nsh_core::keymap::Key::Char(' ')) => return None,
         Some(nsh_core::keymap::Key::Char(_)) | None => {}
         Some(_) => return None,
     }
     if unicode != 0
         && let Some(ch) = char::from_u32(unicode)
         && !ch.is_control()
-        && ch != ' '
+        && (allow_space || ch != ' ')
     {
         // ArkUI's `OH_ArkUI_KeyEvent_GetUnicode` reports uppercase ASCII
         // letters ('A'..'Z') for letter keycodes even when Shift and CapsLock
@@ -150,7 +294,7 @@ pub(crate) fn typing_text(
     if let Some(text) = key_text
         && !text.is_empty()
         && !text.starts_with("KEYCODE_")
-        && text != " "
+        && (allow_space || text != " ")
         && !text.chars().any(char::is_control)
         && (!text.is_ascii() || text.len() == 1)
     {
@@ -170,7 +314,7 @@ pub(crate) fn typing_text(
     }
     if let Some(nsh_core::keymap::Key::Char(ch)) = key
         && !ch.is_control()
-        && ch != ' '
+        && (allow_space || ch != ' ')
     {
         let ch = if ch.is_ascii_alphabetic() {
             if uppercase {
@@ -178,6 +322,8 @@ pub(crate) fn typing_text(
             } else {
                 ch.to_ascii_lowercase()
             }
+        } else if modifiers.shift {
+            shift_us_ascii_symbol(ch)
         } else {
             ch
         };
@@ -240,7 +386,7 @@ pub(crate) fn response_region_percent(
     frame_width: f32,
     frame_height: f32,
     slop: nsh_core::EdgeInsets,
-    clip_path: Option<nsh_core::ClipInset>,
+    clip_path: Option<&nsh_core::ClipPath>,
 ) -> Option<[f32; 4]> {
     let has_area = frame_width > 0.0 && frame_height > 0.0;
     if !has_area {
@@ -254,7 +400,7 @@ pub(crate) fn response_region_percent(
     let mut x1 = frame_width + slop.right.0;
     let mut y1 = frame_height + slop.bottom.0;
     if let Some(clip) = clip_path {
-        let (rect, _) = clip.resolve(nsh_core::geometry::size(
+        let rect = clip.bounds(nsh_core::geometry::size(
             nsh_core::Points(frame_width),
             nsh_core::Points(frame_height),
         ));
@@ -327,6 +473,37 @@ mod tests {
             )
             .as_deref(),
             Some("A")
+        );
+        assert_eq!(
+            typing_text(
+                Some(Key::Char('q')),
+                '@' as u32,
+                Modifiers {
+                    alt: true,
+                    alt_graph: true,
+                    ..Modifiers::default()
+                },
+                Some(false),
+                Some("KEYCODE_Q")
+            )
+            .as_deref(),
+            Some("@")
+        );
+        assert_eq!(
+            typing_text(
+                Some(Key::Char('q')),
+                '@' as u32,
+                Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    alt_graph: true,
+                    ..Modifiers::default()
+                },
+                Some(false),
+                Some("KEYCODE_Q")
+            )
+            .as_deref(),
+            Some("@")
         );
         assert_eq!(
             typing_text(
@@ -606,7 +783,8 @@ mod tests {
         assert!((slop_region[3] - 140.0).abs() < 1e-3);
         let right_only = ClipInset::new().left(Percentage(0.65));
         let region =
-            response_region_percent(260.0, 68.0, EdgeInsets::default(), Some(right_only)).unwrap();
+            response_region_percent(260.0, 68.0, EdgeInsets::default(), Some(&right_only.into()))
+                .unwrap();
         assert!((region[0] - 169.0).abs() < 1e-3);
         assert!((region[1] - 0.0).abs() < 1e-3);
         assert!((region[2] - 35.0).abs() < 1e-3);
@@ -618,16 +796,22 @@ mod tests {
             .bottom(Points(24.0))
             .left(Points(40.0));
         assert_eq!(
-            response_region_percent(200.0, 100.0, EdgeInsets::all(Points(12.0)), Some(inset_box)),
+            response_region_percent(
+                200.0,
+                100.0,
+                EdgeInsets::all(Points(12.0)),
+                Some(&inset_box.into())
+            ),
             Some([40.0, 24.0, 60.0, 52.0])
         );
 
         let collapsed = ClipInset::new().left(Percentage(1.0));
         let empty =
-            response_region_percent(200.0, 100.0, EdgeInsets::default(), Some(collapsed)).unwrap();
+            response_region_percent(200.0, 100.0, EdgeInsets::default(), Some(&collapsed.into()))
+                .unwrap();
         assert_eq!(empty[2], 0.0);
         assert_eq!(
-            response_region_percent(0.0, 0.0, EdgeInsets::default(), Some(inset_box)),
+            response_region_percent(0.0, 0.0, EdgeInsets::default(), Some(&inset_box.into())),
             Some([0.0, 0.0, 0.0, 0.0])
         );
     }
@@ -736,6 +920,46 @@ mod tests {
     }
 
     #[test]
+    fn text_input_for_key_accepts_space_and_shifted_symbols_unlike_typing_text() {
+        use super::{text_input_for_key, typing_text};
+        use nsh_core::keymap::{Key, Modifiers};
+        let none = Modifiers::default();
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(typing_text(Some(Key::Char(' ')), 0, none, None, None), None);
+        assert_eq!(
+            text_input_for_key(Some(Key::Char(' ')), 0, none, None, None).as_deref(),
+            Some(" ")
+        );
+        assert_eq!(
+            text_input_for_key(Some(Key::Char('a')), 0, none, None, None).as_deref(),
+            Some("a")
+        );
+        assert_eq!(
+            text_input_for_key(Some(Key::Char('a')), 0, shift, None, None).as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            text_input_for_key(Some(Key::Char('1')), 0, shift, None, None).as_deref(),
+            Some("!")
+        );
+        assert_eq!(
+            text_input_for_key(Some(Key::Char('a')), 0, ctrl, None, None),
+            None
+        );
+        assert_eq!(
+            text_input_for_key(Some(Key::Enter), 0, none, None, None),
+            None
+        );
+    }
+
+    #[test]
     fn same_mouse_press_time_matches_paired_mouse_and_touch_events() {
         use super::same_mouse_press_time;
 
@@ -746,5 +970,293 @@ mod tests {
         assert!(!same_mouse_press_time(0, 100_000_000));
         assert!(!same_mouse_press_time(100_000_000, 0));
         assert!(!same_mouse_press_time(0, 0));
+    }
+
+    #[test]
+    fn alt_graph_distinguishes_level3_typing_from_shortcuts() {
+        use super::{resolve_alt_graph, switches_to_keyboard_modality, text_input_for_key};
+        use nsh_core::keymap::{Key, Modifiers};
+
+        let right_alt = Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl_only = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+
+        // German AltGr+Q -> '@' via Right Alt or Ctrl+Alt switches modality to keyboard.
+        assert!(resolve_alt_graph(
+            Some(Key::Char('q')),
+            '@' as u32,
+            Some("KEYCODE_Q"),
+            right_alt,
+            true
+        ));
+        assert!(resolve_alt_graph(
+            Some(Key::Char('q')),
+            0,
+            Some("@"),
+            right_alt,
+            true
+        ));
+        assert!(resolve_alt_graph(
+            Some(Key::Char('q')),
+            '@' as u32,
+            Some("KEYCODE_Q"),
+            ctrl_alt,
+            false
+        ));
+        // German AltGr+E -> '€', AltGr+7 -> '{', AltGr+Minus -> '\\', ISO key -> '|'.
+        assert!(resolve_alt_graph(
+            Some(Key::Char('e')),
+            '€' as u32,
+            None,
+            right_alt,
+            true
+        ));
+        assert!(resolve_alt_graph(
+            Some(Key::Char('7')),
+            '{' as u32,
+            None,
+            right_alt,
+            true
+        ));
+        assert!(resolve_alt_graph(
+            Some(Key::Char('-')),
+            '\\' as u32,
+            None,
+            right_alt,
+            true
+        ));
+        assert!(resolve_alt_graph(None, '|' as u32, None, right_alt, true));
+
+        let altgr_mods = Modifiers {
+            alt: true,
+            alt_graph: true,
+            ..Default::default()
+        };
+        assert!(!altgr_mods.holds_shortcut());
+        assert!(switches_to_keyboard_modality(1, false, altgr_mods));
+        assert_eq!(
+            text_input_for_key(
+                Some(Key::Char('q')),
+                '@' as u32,
+                altgr_mods,
+                Some(false),
+                Some("KEYCODE_Q")
+            )
+            .as_deref(),
+            Some("@")
+        );
+
+        // Right Alt shortcuts on US layout (same letter or no printable output) stay shortcuts.
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('k')),
+            'K' as u32,
+            Some("KEYCODE_K"),
+            right_alt,
+            true
+        ));
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('k')),
+            0,
+            Some("K"),
+            right_alt,
+            true
+        ));
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('k')),
+            0,
+            Some("KEYCODE_K"),
+            right_alt,
+            true
+        ));
+        assert!(!resolve_alt_graph(
+            Some(Key::Left),
+            0,
+            Some("KEYCODE_DPAD_LEFT"),
+            right_alt,
+            true
+        ));
+        // US Shift+RightAlt+2 ('@' is the US shifted symbol of '2') stays a shortcut.
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('2')),
+            '@' as u32,
+            None,
+            Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+            true
+        ));
+        // German AltGr+2 -> '²' (unshifted) is AltGr.
+        assert!(resolve_alt_graph(
+            Some(Key::Char('2')),
+            '²' as u32,
+            None,
+            right_alt,
+            true
+        ));
+
+        // Left Alt alone, Ctrl alone, or Meta chords are never AltGr.
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('q')),
+            '@' as u32,
+            None,
+            right_alt,
+            false
+        ));
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('c')),
+            0x03,
+            Some("KEYCODE_C"),
+            ctrl_only,
+            false
+        ));
+        assert!(!resolve_alt_graph(
+            Some(Key::Char('q')),
+            '@' as u32,
+            None,
+            Modifiers {
+                alt: true,
+                cmd: true,
+                ..Default::default()
+            },
+            true
+        ));
+
+        // Genuine shortcuts preserve pointer modality; plain keys and Shift+arrows switch.
+        assert!(!switches_to_keyboard_modality(1, false, ctrl_only));
+        assert!(!switches_to_keyboard_modality(1, false, right_alt));
+        assert!(!switches_to_keyboard_modality(
+            1,
+            true,
+            Modifiers::default()
+        ));
+        assert!(!switches_to_keyboard_modality(
+            2,
+            false,
+            Modifiers::default()
+        ));
+        assert!(switches_to_keyboard_modality(
+            1,
+            false,
+            Modifiers::default()
+        ));
+        assert!(switches_to_keyboard_modality(
+            1,
+            false,
+            Modifiers {
+                shift: true,
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn match_typed_keymap_and_altgr_space() {
+        use super::match_typed_keymap;
+        use nsh_core::keymap::{
+            Key, KeyBinding, KeyFocus, KeyMatch, Keymap, Keystroke, Modifiers, When,
+        };
+
+        let placeholder = Keystroke::parse_with("a", false).unwrap();
+        let table = Keymap::new(vec![]).with_typed(vec![
+            KeyBinding::new(10, placeholder, When::NotEditing, false),
+            KeyBinding::new(20, placeholder, When::Always, true).in_window(7),
+        ]);
+        let idle = KeyFocus::default();
+        let mut editing = KeyFocus::default();
+        editing.editing = true;
+
+        assert_eq!(
+            match_typed_keymap(
+                &table,
+                KeyMatch::None,
+                nsh_core::ROOT_ID,
+                Some(Key::Char('k')),
+                'K' as u32,
+                Modifiers::default(),
+                Some(false),
+                Some("KEYCODE_K"),
+                idle,
+                false,
+            ),
+            Some((KeyMatch::Fire(10), "k".into()))
+        );
+        assert_eq!(
+            match_typed_keymap(
+                &table,
+                KeyMatch::Notify(99),
+                nsh_core::ROOT_ID,
+                Some(Key::Char('k')),
+                'K' as u32,
+                Modifiers::default(),
+                Some(false),
+                Some("KEYCODE_K"),
+                idle,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            match_typed_keymap(
+                &table,
+                KeyMatch::None,
+                7,
+                Some(Key::Char('k')),
+                'k' as u32,
+                Modifiers::default(),
+                Some(false),
+                None,
+                editing,
+                true,
+            ),
+            Some((KeyMatch::Fire(20), "k".into()))
+        );
+        // Plain space is ignored, while AltGr+Space (NBSP U+00A0) produces typed text.
+        assert_eq!(
+            super::typing_text(
+                Some(Key::Char(' ')),
+                ' ' as u32,
+                Modifiers::default(),
+                Some(false),
+                Some(" "),
+            ),
+            None
+        );
+        assert!(super::resolve_alt_graph(
+            Some(Key::Char(' ')),
+            0x00A0,
+            Some("KEYCODE_SPACE"),
+            Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            true,
+        ));
+        assert_eq!(
+            super::typing_text(
+                Some(Key::Char(' ')),
+                0x00A0,
+                Modifiers {
+                    alt: true,
+                    alt_graph: true,
+                    ..Default::default()
+                },
+                Some(false),
+                Some("KEYCODE_SPACE"),
+            )
+            .as_deref(),
+            Some("\u{00a0}")
+        );
     }
 }
