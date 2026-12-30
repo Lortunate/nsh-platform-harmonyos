@@ -1,5 +1,6 @@
 import { AbilityLifecycleCallback, common, UIAbility } from "@kit.AbilityKit";
 import { window } from "@kit.ArkUI";
+import { tryLoadNativeHostModule } from "../core/NativeModule";
 import { PushDriver, PushEventPayload, PushEventReply } from "../core/NshRuntimeTypes";
 import {
   getPlatformProviders,
@@ -30,7 +31,6 @@ const DEFAULT_PRESENTATION: NshPushForegroundPresentation = {
   badge: true,
 };
 
-let cachedPushNative: PushNativeModule | undefined = undefined;
 const attachedAbilities: Map<UIAbility, AttachedAbility> = new Map();
 const pendingBackgroundCompletions: Map<number, (result: string) => void> = new Map();
 let listenerBoundProvider: NshPushProvider | undefined = undefined;
@@ -68,23 +68,8 @@ function formatPushError(error: Object | undefined | null): string {
 }
 
 function getPushNative(): PushNativeModule | undefined {
-  if (cachedPushNative !== undefined) {
-    return cachedPushNative;
-  }
-  const libraryName = "libnsh_platform_harmonyos.so";
-  try {
-    const loaded: ESObject = loadNativeModule(libraryName);
-    const candidate: ESObject =
-      typeof loaded?.nshPushEvent === "function" ? loaded : loaded?.default;
-    const mod = candidate as PushNativeModule;
-    if (mod && typeof mod.nshPushEvent === "function") {
-      cachedPushNative = mod;
-      return mod;
-    }
-  } catch (error) {
-    console.warn(`NSH push native module failed to load: ${String(error)}`);
-  }
-  return undefined;
+  const mod = tryLoadNativeHostModule("nshPushEvent");
+  return mod !== undefined ? (mod as PushNativeModule) : undefined;
 }
 
 function emitPushEvent(event: PushEventPayload): PushEventReply | undefined {

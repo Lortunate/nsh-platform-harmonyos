@@ -1,4 +1,4 @@
-import { UIAbility, Want } from "@kit.AbilityKit";
+import { AbilityConstant, UIAbility, Want } from "@kit.AbilityKit";
 import { window } from "@kit.ArkUI";
 import { deviceInfo } from "@kit.BasicServicesKit";
 import {
@@ -6,12 +6,12 @@ import {
   onLaunchWant,
   onNotificationWant,
   onPrepareToTerminateAsync,{{pushAbilityImport}}
-} from "@nsh/harmonyos";
+} from "@nsh/harmonyos";{{abilityHookImports}}
 
 export default class EntryAbility extends UIAbility {
-  onCreate(want: Want): void {
+  onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     onAbilityWant(want, "create");
-    onNotificationWant(want, this.context);{{onPushAbilityCreate}}
+    onNotificationWant(want, this.context);{{onPushAbilityCreate}}{{onAbilityHooksCreate}}
     const devUrl = want.parameters?.["nsh.devUrl"];
     if (typeof devUrl === "string" && devUrl.length > 0) {
       AppStorage.setOrCreate("nsh.devUrl", devUrl);
@@ -25,12 +25,12 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  onNewWant(want: Want): void {
+  onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     onAbilityWant(want, "new-want");
     const isNotification =
       typeof want.parameters?.["nsh.notification"] === "string" ||
       typeof want.parameters?.["nsh.pushNotification"] === "string";
-    onNotificationWant(want, this.context);
+    onNotificationWant(want, this.context);{{onAbilityHooksNewWant}}
     if (isNotification) {
       return;
     }
@@ -106,4 +106,13 @@ export default class EntryAbility extends UIAbility {
   onPrepareToTerminateAsync(): Promise<boolean> {
     return onPrepareToTerminateAsync();
   }
+
+  onForeground(): void {
+{{onAbilityHooksForeground}}  }
+
+  onBackground(): void {
+{{onAbilityHooksBackground}}  }
+
+  onDestroy(): void {
+{{onAbilityHooksDestroy}}  }
 }
