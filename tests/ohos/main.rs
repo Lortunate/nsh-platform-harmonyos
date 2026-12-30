@@ -177,6 +177,10 @@ mod pan;
 #[allow(dead_code)]
 mod wheel;
 
+#[path = "../../src/ability_hooks.rs"]
+#[allow(dead_code)]
+mod ability_hooks;
+
 #[path = "../../src/render/canvas_cache.rs"]
 mod canvas_cache;
 
@@ -2569,6 +2573,455 @@ function sliceBetween(src, from, until) {
     }
 
     #[test]
+    fn arkts_ability_hooks_and_native_module_contracts() {
+        let template_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("template/entry/src/main/ets/entryability/EntryAbility.ets");
+        let entry_template = fs::read_to_string(&template_path).expect("read EntryAbility.ets");
+        let rendered_with_hooks = crate::ability_hooks::render_entry_ability(
+            &entry_template,
+            &[
+                "@example/ohos-plugins".to_owned(),
+                "@example/ohos-plugins#secondary".to_owned(),
+            ],
+            true,
+        );
+        let rendered_bare = crate::ability_hooks::render_entry_ability(&entry_template, &[], false);
+        let rendered_with_hooks_json =
+            serde_json::to_string(&rendered_with_hooks).expect("serialize rendered EntryAbility");
+        let rendered_bare_json =
+            serde_json::to_string(&rendered_bare).expect("serialize bare EntryAbility");
+
+        let script = format!(
+            r#"
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const {{ stripTypeScriptTypes }} = require('node:module');
+
+const RENDERED_WITH_HOOKS = {rendered_with_hooks_json};
+const RENDERED_BARE = {rendered_bare_json};
+
+function stripImportsAndExports(src) {{
+  return src
+    .replace(/^import\s+[\s\S]*?from\s+["'][^"']+["'];\s*$/gm, '')
+    .replace(/^export\s+default\s+/gm, '')
+    .replace(/^export\s+\{{[\s\S]*?\}};\s*$/gm, '')
+    .replace(/^export\s+(?=(?:async\s+)?(?:function|class|const|let|interface|type)\b)/gm, '');
+}}
+
+// 1. Public exports & ArkTS-strict interface signatures.
+const indexEts = fs.readFileSync('arkts/index.ets', 'utf8');
+assert.ok(
+  indexEts.includes('export {{ NshAbilityHook }} from "./src/main/ets/core/NshAbilityHook";'),
+  'arkts/index.ets must export NshAbilityHook',
+);
+assert.ok(
+  indexEts.includes('export {{ resolveNativeExport }} from "./src/main/ets/core/NativeModule";'),
+  'arkts/index.ets must export resolveNativeExport',
+);
+assert.equal(
+  indexEts.includes('loadNativeHostModule') || indexEts.includes('tryLoadNativeHostModule'),
+  false,
+  'arkts/index.ets must not expose internal native host module loaders',
+);
+
+const hookTypesSrc = fs.readFileSync('arkts/src/main/ets/core/NshAbilityHook.ets', 'utf8');
+for (const expected of [
+  'export interface NshAbilityHook',
+  'onCreate?: (',
+  'onNewWant?: (',
+  'context: common.UIAbilityContext,',
+  'want: Want,',
+  'launchParam: AbilityConstant.LaunchParam,',
+  'onForeground?: (context: common.UIAbilityContext) => void;',
+  'onBackground?: (context: common.UIAbilityContext) => void;',
+  'onDestroy?: (context: common.UIAbilityContext) => void;',
+]) {{
+  assert.ok(hookTypesSrc.includes(expected), 'NshAbilityHook.ets missing: ' + expected);
+}}
+assert.equal(
+  hookTypesSrc.includes('native?: Object'),
+  false,
+  'NshAbilityHook.ets must not expose raw untyped native?: Object',
+);
+
+// 2. Centralized native library loading: only NativeModule.ets calls loadNativeModule for the .so.
+for (const rel of [
+  'arkts/src/main/ets/core/NshHost.ets',
+  'arkts/src/main/ets/core/NativeExtensions.ets',
+  'arkts/src/main/ets/features/NativePush.ets',
+]) {{
+  const src = fs.readFileSync(rel, 'utf8');
+  assert.equal(
+    src.includes('loadNativeModule("libnsh_platform_harmonyos.so")'),
+    false,
+    rel + ' must delegate native library loading to NativeModule.ets',
+  );
+}}
+const nativeModuleSrc = fs.readFileSync('arkts/src/main/ets/core/NativeModule.ets', 'utf8');
+assert.ok(
+  nativeModuleSrc.includes('loadNativeModule(NATIVE_LIBRARY_NAME)') &&
+    nativeModuleSrc.includes('export function resolveNativeExport<T>(symbol: string): T | undefined'),
+  'NativeModule.ets must centralize loadNativeModule(NATIVE_LIBRARY_NAME) and export generic resolveNativeExport<T>',
+);
+assert.equal(
+  nativeModuleSrc.includes('getOwnPropertyNames'),
+  false,
+  'NativeModule.ets must not use ArkTS-restricted Object.getOwnPropertyNames',
+);
+
+function instantiateNativeModule(loaderImpl, warnings) {{
+  return new Function(
+    'loadNativeModule',
+    'console',
+    stripTypeScriptTypes(stripImportsAndExports(nativeModuleSrc)) +
+      '\nreturn {{ loadNativeHostModule, tryLoadNativeHostModule, resolveNativeExport }};',
+  )(loaderImpl, {{ warn: (msg) => warnings.push(String(msg)) }});
+}}
+
+// 3. Execute real NativeModule.ets: resolveNativeExport + internal host loaders.
+{{
+  let loadCalls = 0;
+  const warnings = [];
+  const rawExports = {{
+    nshRegisterSessionBinder: () => {{}},
+    nshAbilityWant: () => {{}},
+    nshPushEvent: () => ({{ banner: true }}),
+    getCapabilities: () => ({{ apiLevel: 23 }}),
+    customBridge: (x) => x * 2,
+    nshmCustomInit: (tag) => 'nshm:' + tag,
+    customNumber: 42,
+  }};
+  const api = instantiateNativeModule((lib) => {{
+    assert.equal(lib, 'libnsh_platform_harmonyos.so');
+    loadCalls += 1;
+    // Also exercise non-enumerable .default wrapper objects.
+    const wrapper = {{}};
+    Object.defineProperty(wrapper, 'default', {{ value: rawExports, enumerable: false }});
+    return wrapper;
+  }}, warnings);
+
+  // Resolves custom & third-party nshm* #[napi] functions through .default wrapper and caches module load.
+  const bridge = api.resolveNativeExport('customBridge');
+  assert.equal(typeof bridge, 'function');
+  assert.equal(bridge(21), 42);
+  const nshmInit = api.resolveNativeExport('nshmCustomInit');
+  assert.equal(typeof nshmInit, 'function');
+  assert.equal(nshmInit('ok'), 'nshm:ok');
+  assert.equal(api.resolveNativeExport('customBridge'), bridge);
+  assert.equal(api.loadNativeHostModule('nshRegisterSessionBinder'), rawExports);
+  assert.equal(api.tryLoadNativeHostModule('nshPushEvent'), rawExports);
+  assert.equal(loadCalls, 1, 'native module must be loaded once and cached');
+  assert.equal(warnings.length, 0);
+
+  // Rejects internal nsh / nsh_* / nsh[A-Z]* ABI symbols, prototype/reserved names, invalid identifiers, and non-functions.
+  for (const blocked of [
+    'nsh',
+    'nsh_internal',
+    'nshRegisterSessionBinder',
+    'nshAbilityWant',
+    'nshPushEvent',
+    'nshCreateSession',
+    'toString',
+    'valueOf',
+    'hasOwnProperty',
+    'constructor',
+    'prototype',
+    '__proto__',
+    'default',
+    '',
+    '123bad',
+    'a.b',
+    'customNumber',
+    'missingExport',
+  ]) {{
+    assert.equal(
+      api.resolveNativeExport(blocked),
+      undefined,
+      'resolveNativeExport must reject ' + JSON.stringify(blocked),
+    );
+  }}
+}}
+
+// Direct (non-default-wrapped) exports work identically via getCapabilities marker too.
+{{
+  const warnings = [];
+  const directMod = {{
+    getCapabilities: () => ({{ apiLevel: 20 }}),
+    acmeInit: (tag) => 'ok:' + tag,
+  }};
+  const api = instantiateNativeModule(() => directMod, warnings);
+  const initFn = api.resolveNativeExport('acmeInit');
+  assert.equal(typeof initFn, 'function');
+  assert.equal(initFn('embedded'), 'ok:embedded');
+  assert.equal(warnings.length, 0);
+}}
+
+// Unvalidated wrapper object (missing nshRegisterSessionBinder & getCapabilities) is rejected strictly.
+{{
+  const warnings = [];
+  const api = instantiateNativeModule(() => ({{ customBridge: () => 1 }}), warnings);
+  assert.equal(api.resolveNativeExport('customBridge'), undefined);
+  assert.equal(warnings.length, 1);
+  assert.throws(
+    () => api.loadNativeHostModule('nshRegisterSessionBinder'),
+    /does not export nshRegisterSessionBinder/,
+  );
+}}
+
+// Throwing loadNativeModule degrades safely for resolveNativeExport and tryLoadNativeHostModule.
+{{
+  const warnings = [];
+  const api = instantiateNativeModule(() => {{
+    throw new Error('dlopen failed');
+  }}, warnings);
+  assert.equal(api.resolveNativeExport('customBridge'), undefined);
+  assert.equal(api.tryLoadNativeHostModule('nshPushEvent'), undefined);
+  assert.equal(warnings.length, 2);
+}}
+
+// 4. Execute REAL rendered EntryAbility.ets (with 2 abilityHooks + push).
+assert.equal(
+  RENDERED_WITH_HOOKS.includes('{{{{'),
+  false,
+  'rendered EntryAbility.ets must have no unexpanded placeholders',
+);
+for (const forbidden of [
+  'loadAbilityNative',
+  'loadNativeModule',
+  'nshRegisterSessionBinder',
+  'import * as nshNative',
+]) {{
+  assert.equal(
+    RENDERED_WITH_HOOKS.includes(forbidden),
+    false,
+    'rendered EntryAbility.ets must not contain ' + forbidden,
+  );
+}}
+assert.ok(
+  RENDERED_WITH_HOOKS.includes('import abilityHook0 from "@example/ohos-plugins";'),
+  'rendered EntryAbility.ets missing default hook import',
+);
+assert.ok(
+  RENDERED_WITH_HOOKS.includes('import {{ secondary as abilityHook1 }} from "@example/ohos-plugins";'),
+  'rendered EntryAbility.ets missing named hook import',
+);
+
+function buildEntryAbilityClass(renderedSrc, bindings) {{
+  const executable = stripTypeScriptTypes(stripImportsAndExports(renderedSrc));
+  const paramNames = Object.keys(bindings);
+  const paramValues = paramNames.map((k) => bindings[k]);
+  return new Function(
+    ...paramNames,
+    executable + '\nreturn EntryAbility;',
+  )(...paramValues);
+}}
+
+{{
+  const nativeWarnings = [];
+  const nativeApi = instantiateNativeModule(
+    () => ({{
+      default: {{
+        nshRegisterSessionBinder: () => {{}},
+        customBridge: () => 42,
+      }},
+    }}),
+    nativeWarnings,
+  );
+
+  const events = [];
+  const warnings = [];
+  const emitted = [];
+  const storage = new Map();
+  const fakeContext = {{
+    id: 'ctx-1',
+    eventHub: {{
+      emit: (name, payload) => emitted.push([name, payload]),
+    }},
+  }};
+  class MockUIAbility {{
+    constructor(context) {{
+      this.context = context;
+    }}
+  }}
+
+  const createWant = {{ uri: 'app://open', parameters: {{}} }};
+  const createLaunchParam = {{ launchReason: 1, lastExitReason: 0 }};
+  const normalNewWant = {{ uri: 'app://second', parameters: {{ 'nsh.args': ['--foo'] }} }};
+  const normalLaunchParam = {{ launchReason: 2, lastExitReason: 0 }};
+  const notifNewWant = {{ uri: 'app://notif', parameters: {{ 'nsh.notification': 'payload-1' }} }};
+  const notifLaunchParam = {{ launchReason: 3, lastExitReason: 0 }};
+
+  const EntryAbility = buildEntryAbilityClass(RENDERED_WITH_HOOKS, {{
+    UIAbility: MockUIAbility,
+    deviceInfo: {{ deviceType: 'phone' }},
+    AppStorage: {{ setOrCreate: (k, v) => storage.set(k, v) }},
+    onAbilityWant: (want, kind) => events.push(['onAbilityWant', kind, want]),
+    onNotificationWant: (want, ctx) => events.push(['onNotificationWant', ctx, want]),
+    onPushAbilityCreate: (ability) => events.push(['onPushAbilityCreate', ability.context]),
+    onLaunchWant: (ctx, want, isCreate) => {{
+      events.push(['onLaunchWant', ctx, want, isCreate]);
+      return false;
+    }},
+    onPrepareToTerminateAsync: () => Promise.resolve(false),
+    console: {{ warn: (m) => warnings.push(String(m)) }},
+    abilityHook0: {{
+      onCreate: (ctx, want, launchParam) => {{
+        const fn = nativeApi.resolveNativeExport('customBridge');
+        events.push(['h0.onCreate', ctx, want, launchParam, fn()]);
+        throw new Error('h0 create boom');
+      }},
+      onNewWant: (ctx, want, launchParam) => {{
+        events.push(['h0.onNewWant', ctx, want, launchParam]);
+      }},
+      onForeground: (ctx) => {{
+        events.push(['h0.onForeground', ctx]);
+        throw new Error('h0 foreground boom');
+      }},
+      onBackground: (ctx) => {{
+        events.push(['h0.onBackground', ctx]);
+      }},
+      onDestroy: (ctx) => {{
+        events.push(['h0.onDestroy', ctx]);
+      }},
+    }},
+    abilityHook1: {{
+      onCreate: (ctx, want, launchParam) => {{
+        events.push(['h1.onCreate', ctx, want, launchParam]);
+      }},
+      onNewWant: (ctx, want, launchParam) => {{
+        events.push(['h1.onNewWant', ctx, want, launchParam]);
+        throw new Error('h1 newWant boom');
+      }},
+      onForeground: (ctx) => {{
+        events.push(['h1.onForeground', ctx]);
+      }},
+      onBackground: (ctx) => {{
+        events.push(['h1.onBackground', ctx]);
+        throw new Error('h1 background boom');
+      }},
+      onDestroy: (ctx) => {{
+        events.push(['h1.onDestroy', ctx]);
+        throw new Error('h1 destroy boom');
+      }},
+    }},
+  }});
+
+  const ability = new EntryAbility(fakeContext);
+
+  // onCreate: after onNotificationWant + onPushAbilityCreate, before onLaunchWant; exact args & isolation.
+  ability.onCreate(createWant, createLaunchParam);
+  assert.deepEqual(events, [
+    ['onAbilityWant', 'create', createWant],
+    ['onNotificationWant', fakeContext, createWant],
+    ['onPushAbilityCreate', fakeContext],
+    ['h0.onCreate', fakeContext, createWant, createLaunchParam, 42],
+    ['h1.onCreate', fakeContext, createWant, createLaunchParam],
+    ['onLaunchWant', fakeContext, createWant, true],
+  ]);
+  assert.strictEqual(events[3][1], fakeContext);
+  assert.strictEqual(events[3][2], createWant);
+  assert.strictEqual(events[3][3], createLaunchParam);
+  assert.strictEqual(events[4][1], fakeContext);
+  assert.strictEqual(events[4][2], createWant);
+  assert.strictEqual(events[4][3], createLaunchParam);
+
+  // onNewWant (normal): consistently AFTER onNotificationWant, exact args & isolation.
+  events.length = 0;
+  ability.onNewWant(normalNewWant, normalLaunchParam);
+  assert.deepEqual(events, [
+    ['onAbilityWant', 'new-want', normalNewWant],
+    ['onNotificationWant', fakeContext, normalNewWant],
+    ['h0.onNewWant', fakeContext, normalNewWant, normalLaunchParam],
+    ['h1.onNewWant', fakeContext, normalNewWant, normalLaunchParam],
+    ['onLaunchWant', fakeContext, normalNewWant, false],
+  ]);
+  assert.strictEqual(events[2][1], fakeContext);
+  assert.strictEqual(events[2][2], normalNewWant);
+  assert.strictEqual(events[2][3], normalLaunchParam);
+  assert.deepEqual(emitted, [['nsh.secondInstance', ['--foo']]]);
+
+  // onNewWant (notification tap): still runs AFTER onNotificationWant and BEFORE early return.
+  events.length = 0;
+  emitted.length = 0;
+  ability.onNewWant(notifNewWant, notifLaunchParam);
+  assert.deepEqual(events, [
+    ['onAbilityWant', 'new-want', notifNewWant],
+    ['onNotificationWant', fakeContext, notifNewWant],
+    ['h0.onNewWant', fakeContext, notifNewWant, notifLaunchParam],
+    ['h1.onNewWant', fakeContext, notifNewWant, notifLaunchParam],
+  ]);
+  assert.deepEqual(emitted, [], 'notification want must still return early before secondInstance');
+
+  // onForeground & onBackground: forward order with context and error isolation.
+  events.length = 0;
+  ability.onForeground();
+  ability.onBackground();
+  assert.deepEqual(events, [
+    ['h0.onForeground', fakeContext],
+    ['h1.onForeground', fakeContext],
+    ['h0.onBackground', fakeContext],
+    ['h1.onBackground', fakeContext],
+  ]);
+  assert.strictEqual(events[0][1], fakeContext);
+  assert.strictEqual(events[3][1], fakeContext);
+
+  // onDestroy: reverse LIFO order (hook1 before hook0) with context and error isolation.
+  events.length = 0;
+  ability.onDestroy();
+  assert.deepEqual(events, [
+    ['h1.onDestroy', fakeContext],
+    ['h0.onDestroy', fakeContext],
+  ]);
+  assert.strictEqual(events[0][1], fakeContext);
+  assert.strictEqual(events[1][1], fakeContext);
+
+  assert.equal(warnings.length, 6, 'all 6 throwing hook invocations must be isolated and warned');
+  assert.equal(nativeWarnings.length, 0);
+}}
+
+// 5. Execute REAL rendered bare EntryAbility.ets (empty hooks, no push).
+assert.equal(RENDERED_BARE.includes('{{{{'), false);
+assert.equal(RENDERED_BARE.includes('abilityHook'), false);
+assert.equal(RENDERED_BARE.includes('runAbilityHook'), false);
+{{
+  const events = [];
+  const fakeContext = {{ id: 'bare-ctx', eventHub: {{ emit: () => {{}} }} }};
+  class MockUIAbility {{
+    constructor(context) {{
+      this.context = context;
+    }}
+  }}
+  const BareEntryAbility = buildEntryAbilityClass(RENDERED_BARE, {{
+    UIAbility: MockUIAbility,
+    deviceInfo: {{ deviceType: 'phone' }},
+    AppStorage: {{ setOrCreate: () => {{}} }},
+    onAbilityWant: (_w, kind) => events.push(kind),
+    onNotificationWant: () => events.push('notif'),
+    onLaunchWant: () => {{
+      events.push('launch');
+      return false;
+    }},
+    onPrepareToTerminateAsync: () => Promise.resolve(false),
+    console: {{ warn: () => {{ throw new Error('unexpected warning'); }} }},
+  }});
+  const bare = new BareEntryAbility(fakeContext);
+  bare.onCreate({{ parameters: {{}} }}, {{ launchReason: 1 }});
+  bare.onNewWant({{ parameters: {{}} }}, {{ launchReason: 2 }});
+  bare.onForeground();
+  bare.onBackground();
+  bare.onDestroy();
+  assert.deepEqual(events, ['create', 'notif', 'launch', 'new-want', 'notif', 'launch']);
+}}
+"#
+        );
+
+        run_node_script(
+            "EntryAbility abilityHooks & NativeModule contracts",
+            &script,
+        );
+    }
+
+    #[test]
     fn arkts_native_location_contracts() {
         run_node_script(
             "NativeLocation.ets contract test",
@@ -3758,6 +4211,7 @@ const stripImportsAndExports = (src) =>
   const typesSrc = readEts('providers/PlatformProviderTypes');
   const hmsSrc = readEts('providers/HmsPushProvider');
   const providersSrc = readEts('providers/PlatformProviders');
+  const nativeModuleSrc = readEts('core/NativeModule');
   const nativePushSrc = readEts('features/NativePush');
 
   // Verify HmsPushProvider uses a static import of `@hms.core.push.pushService`
@@ -4095,8 +4549,9 @@ const stripImportsAndExports = (src) =>
     'AbilityLifecycleCallback',
     'getPlatformProviders',
     'loadNativeModule',
-    stripTypeScriptTypes(stripImportsAndExports(nativePushSrc)) +
-      '\nreturn { NativePush, onPushAbilityCreate, completePushBackground };',
+    stripTypeScriptTypes(
+      stripImportsAndExports(nativeModuleSrc) + '\n' + stripImportsAndExports(nativePushSrc),
+    ) + '\nreturn { NativePush, onPushAbilityCreate, completePushBackground };',
   )(MockAbilityLifecycleCallback, providersApi.getPlatformProviders, () => mockNativeMod);
 
   let boundListener = undefined;

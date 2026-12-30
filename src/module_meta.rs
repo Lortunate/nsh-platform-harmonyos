@@ -26,6 +26,9 @@
 //! [package.metadata.nsh.features.lottie.harmonyos.dependencies]
 //! "@ohos/lottie" = "^2.0.0"
 //! "@acme/kit" = "file:ohos/kit.har"
+//!
+//! [package.metadata.nsh.features.lottie.harmonyos]
+//! abilityHooks = ["@acme/kit#lifecycleHook"]
 //! ```
 //!
 //! Precedence matches upstream `nsh`'s `module_meta.rs`:
@@ -173,6 +176,10 @@ pub(crate) struct HarmonyMeta {
     pub(crate) ability_sources: BTreeMap<String, PathBuf>,
     /// External HAR / SDK provider modules for share, trash, speech, tray, and push.
     pub(crate) providers: PlatformProviders,
+    /// External HAR / SDK lifecycle hook specifiers (`"pkg"` or `"pkg#exportName"`)
+    /// invoked from generated `EntryAbility` (`onCreate`, `onNewWant`, `onForeground`,
+    /// `onBackground`, `onDestroy`).
+    pub(crate) ability_hooks: Vec<String>,
 }
 
 impl HarmonyMeta {
@@ -745,6 +752,15 @@ impl ModuleMeta {
                 app.providers.crate_slots.insert(slot.to_owned());
             }
         }
+        // Register sorted crate hooks before app-level hooks (matching provider
+        // precedence), deduplicating cleanly while preserving deterministic order.
+        let mut merged_hooks = self.meta.ability_hooks.clone();
+        for hook in &app.ability_hooks {
+            if !merged_hooks.contains(hook) {
+                merged_hooks.push(hook.clone());
+            }
+        }
+        app.ability_hooks = merged_hooks;
         if app.query_schemes.len() > 50 {
             bail!(
                 "harmonyos.querySchemes has {} entries (HarmonyOS allows at most 50)",
@@ -777,6 +793,7 @@ impl ModuleMeta {
                 "dependencies" => self.merge_dependencies(owner, dir, at, value, is_app)?,
                 "strings" => self.merge_strings(owner, at, value, is_app)?,
                 "provider" | "providers" => self.merge_providers(owner, at, key, value)?,
+                "abilityHooks" => self.merge_ability_hooks(owner, at, value)?,
                 "launchScreen" if is_app => {}
                 _ => warnings.push(format!(
                     "{owner}: {at} `harmonyos.{key}` is not something this nsh-platform-harmonyos reads: left out"
@@ -828,6 +845,23 @@ impl ModuleMeta {
                         second: owner.to_owned(),
                     });
                 }
+            }
+        }
+        Ok(())
+    }
+
+    fn merge_ability_hooks(&mut self, owner: &str, at: &str, value: &Value) -> anyhow::Result<()> {
+        let list = value
+            .as_array()
+            .with_context(|| format!("{owner}: {at} `harmonyos.abilityHooks` must be an array"))?;
+        for item in list {
+            let raw = item.as_str().with_context(|| {
+                format!("{owner}: {at} `harmonyos.abilityHooks` entries must be strings")
+            })?;
+            let spec = validate_module_specifier("ability hook", raw)
+                .with_context(|| format!("{owner}: {at} `harmonyos.abilityHooks`"))?;
+            if !self.meta.ability_hooks.contains(&spec) {
+                self.meta.ability_hooks.push(spec);
             }
         }
         Ok(())
@@ -1262,7 +1296,7 @@ impl ModuleMeta {
         value: &Value,
     ) -> anyhow::Result<()> {
         if let Some(raw) = value.as_str() {
-            let spec = validate_provider_specifier(raw)
+            let spec = validate_module_specifier("provider", raw)
                 .with_context(|| format!("{owner}: {at} `harmonyos.{field}`"))?;
             self.set_provider_slot(owner, "all", spec);
             return Ok(());
@@ -1284,7 +1318,7 @@ impl ModuleMeta {
             let raw_str = raw.as_str().with_context(|| {
                 format!("{owner}: {at} `harmonyos.{field}.{slot}` must be a non-empty module specifier string")
             })?;
-            let spec = validate_provider_specifier(raw_str)
+            let spec = validate_module_specifier("provider", raw_str)
                 .with_context(|| format!("{owner}: {at} `harmonyos.{field}.{slot}`"))?;
             self.set_provider_slot(owner, slot, spec);
         }
@@ -1317,11 +1351,7 @@ impl ModuleMeta {
 }
 
 pub(crate) fn split_provider_specifier(spec: &str) -> (&str, Option<&str>) {
-    match spec.split_once('#') {
-        Some((module_path, "default")) => (module_path, None),
-        Some((module_path, export_name)) => (module_path, Some(export_name)),
-        None => (spec, None),
-    }
+    crate::ability_hooks::split_module_specifier(spec)
 }
 
 /// Extracts the ohpm package name (`"@scope/pkg"` or `"pkg"`) when `module_path`
@@ -1351,17 +1381,15 @@ fn is_valid_ident(ident: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'))
 }
 
-fn validate_provider_specifier(raw: &str) -> anyhow::Result<String> {
+fn validate_module_specifier(kind: &str, raw: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 256 || trimmed.contains("..") {
-        bail!("invalid provider module specifier {raw:?}");
+        bail!("invalid {kind} module specifier {raw:?}");
     }
     let (module_path, export_name) = match trimmed.split_once('#') {
         Some((m, e)) => {
             if e.is_empty() || e.contains('#') || !is_valid_ident(e) {
-                bail!(
-                    "invalid provider export name {e:?} in {raw:?} (expected `module#exportName`)"
-                );
+                bail!("invalid {kind} export name {e:?} in {raw:?} (expected `module#exportName`)");
             }
             (m, (e != "default").then_some(e))
         }
@@ -1376,14 +1404,14 @@ fn validate_provider_specifier(raw: &str) -> anyhow::Result<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '/' | '.' | '-' | '_' | ':'))
     {
-        bail!("invalid provider module specifier {raw:?}");
+        bail!("invalid {kind} module specifier {raw:?}");
     }
     if let Some(rest) = module_path.strip_prefix('@')
         && !rest.contains('/')
         && !rest.contains('.')
     {
         bail!(
-            "invalid scoped provider module specifier {raw:?} (expected `@scope/pkg` or `@kit.Name`)"
+            "invalid scoped {kind} module specifier {raw:?} (expected `@scope/pkg` or `@kit.Name`)"
         );
     }
     let pkg_root = provider_ohpm_package(module_path);
@@ -1391,7 +1419,7 @@ fn validate_provider_specifier(raw: &str) -> anyhow::Result<String> {
         pkg_root.as_deref().unwrap_or(module_path),
         "@nsh/harmonyos" | "libnsh_platform_harmonyos.so"
     ) {
-        bail!("provider module specifier {raw:?} cannot reference NSH itself");
+        bail!("{kind} module specifier {raw:?} cannot reference NSH itself");
     }
     Ok(match export_name {
         Some(export) => format!("{module_path}#{export}"),
@@ -3085,5 +3113,108 @@ querySchemes = ["ShouldNotMerge"]
             .unwrap();
         assert_eq!(loc.reason.as_deref(), Some("Track route."));
         assert!(custom.clashes.is_empty());
+    }
+
+    #[test]
+    fn merges_ability_hooks_crates_before_app_with_dedup_and_validation() {
+        let mut app = HarmonyMeta::from_app_json(
+            Path::new("/work/app"),
+            &json!({
+                "harmonyos": {
+                    "abilityHooks": [
+                        "@example/ohos-plugins",
+                        "@example/ohos-plugins#default",
+                        "@acme/analytics#hook"
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            app.ability_hooks,
+            vec![
+                "@example/ohos-plugins".to_owned(),
+                "@acme/analytics#hook".to_owned(),
+            ]
+        );
+
+        let (crates, warnings) = ModuleMeta::from_metadata(&metadata(&[
+            (
+                "crate-b",
+                "/work/crate-b/Cargo.toml",
+                json!({
+                    "nsh": {
+                        "harmonyos": {
+                            "abilityHooks": [
+                                "@example/ohos-plugins",
+                                "@crate/lifecycle#entry"
+                            ]
+                        }
+                    }
+                }),
+                &[],
+            ),
+            (
+                "crate-a",
+                "/work/crate-a/Cargo.toml",
+                json!({
+                    "nsh": {
+                        "harmonyos": {
+                            "abilityHooks": ["@crate/early"]
+                        }
+                    }
+                }),
+                &[],
+            ),
+        ]))
+        .unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        crates.apply(&mut app).unwrap();
+        assert_eq!(
+            app.ability_hooks,
+            vec![
+                "@crate/early".to_owned(),
+                "@example/ohos-plugins".to_owned(),
+                "@crate/lifecycle#entry".to_owned(),
+                "@acme/analytics#hook".to_owned(),
+            ]
+        );
+
+        let reserved_err = format!(
+            "{:#}",
+            HarmonyMeta::from_app_json(
+                Path::new("/work/app"),
+                &json!({ "harmonyos": { "abilityHooks": ["@nsh/harmonyos"] } }),
+            )
+            .unwrap_err()
+        );
+        assert!(
+            reserved_err.contains("ability hook module specifier")
+                && !reserved_err.contains("provider module specifier"),
+            "{reserved_err}"
+        );
+
+        let native_err = format!(
+            "{:#}",
+            HarmonyMeta::from_app_json(
+                Path::new("/work/app"),
+                &json!({ "harmonyos": { "abilityHooks": ["libnsh_platform_harmonyos.so"] } }),
+            )
+            .unwrap_err()
+        );
+        assert!(native_err.contains("ability hook"), "{native_err}");
+
+        let bad_export_err = format!(
+            "{:#}",
+            HarmonyMeta::from_app_json(
+                Path::new("/work/app"),
+                &json!({ "harmonyos": { "abilityHooks": ["@acme/kit#123bad"] } }),
+            )
+            .unwrap_err()
+        );
+        assert!(
+            bad_export_err.contains("invalid ability hook export name"),
+            "{bad_export_err}"
+        );
     }
 }

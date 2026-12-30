@@ -1,4 +1,5 @@
 import { common, Want } from "@kit.AbilityKit";
+import { loadNativeHostModule } from "./NativeModule";
 
 export type WantKind = "create" | "new-want";
 
@@ -6,27 +7,8 @@ interface AbilityWantNative {
   nshAbilityWant(kind: string, payload: string): void;
 }
 
-let cachedAbilityWantNative: AbilityWantNative | undefined = undefined;
-
 function getAbilityWantNative(): AbilityWantNative {
-  if (cachedAbilityWantNative !== undefined) {
-    return cachedAbilityWantNative;
-  }
-  const libraryName = "libnsh_platform_harmonyos.so";
-  let loaded: ESObject;
-  try {
-    loaded = loadNativeModule(libraryName);
-  } catch (error) {
-    throw new Error(`${libraryName} failed to load: ${String(error)}`);
-  }
-  const candidate: ESObject =
-    typeof loaded?.nshAbilityWant === "function" ? loaded : loaded?.default;
-  const mod = candidate as AbilityWantNative;
-  if (!mod || typeof mod.nshAbilityWant !== "function") {
-    throw new Error(`${libraryName} does not export nshAbilityWant`);
-  }
-  cachedAbilityWantNative = mod;
-  return mod;
+  return loadNativeHostModule("nshAbilityWant") as AbilityWantNative;
 }
 
 function jsonReplacer(_key: string, value: ESObject): ESObject {

@@ -63,6 +63,7 @@ import {
 } from "./NshFeatures";
 import { getPlatformProviders, type NshShareAnchor } from "../providers/PlatformProviders";
 import { startAbilityForResult } from "./NativeExtensions";
+import { loadNativeHostModule } from "./NativeModule";
 import { NativeSystem } from "./NativeSystem";
 
 interface ShareErrorCarrier {
@@ -344,27 +345,11 @@ interface NshNativeModule {
   nshWebEvent(event: WebEventPayload): boolean;
 }
 
-let cachedNativeModule: NshNativeModule | undefined = undefined;
-
 function getNativeModule(): NshNativeModule {
-  if (cachedNativeModule !== undefined) {
-    return cachedNativeModule;
-  }
-  const libraryName = "libnsh_platform_harmonyos.so";
-  let loaded: ESObject;
-  try {
-    loaded = loadNativeModule(libraryName);
-  } catch (error) {
-    throw new Error(`${libraryName} failed to load: ${String(error)}`);
-  }
-  const candidate: ESObject =
-    typeof loaded?.nshRegisterSessionBinder === "function" ? loaded : loaded?.default;
-  const mod = candidate as NshNativeModule;
-  if (!mod || typeof mod.nshRegisterSessionBinder !== "function") {
-    throw new Error(`${libraryName} does not export the Native Shell OHOS host ABI`);
-  }
-  cachedNativeModule = mod;
-  return mod;
+  return loadNativeHostModule(
+    "nshRegisterSessionBinder",
+    "libnsh_platform_harmonyos.so does not export the Native Shell OHOS host ABI",
+  ) as NshNativeModule;
 }
 
 function toAvoidRect(rect: window.Rect): AvoidRectPayload {

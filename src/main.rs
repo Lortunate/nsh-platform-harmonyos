@@ -18,6 +18,7 @@
 //!    SDK's debug keys when the project has no signature ([`sign`]), and
 //!    `run` installs and starts it with `hdc`.
 
+mod ability_hooks;
 mod embedded {
     include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 }

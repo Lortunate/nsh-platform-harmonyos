@@ -18,6 +18,8 @@ export {
   onBackPressIntercept,
 } from "libnsh_platform_harmonyos.so";
 export { onAbilityWant, WantKind } from "./src/main/ets/core/NativeExtensions";
+export { resolveNativeExport } from "./src/main/ets/core/NativeModule";
+export { NshAbilityHook } from "./src/main/ets/core/NshAbilityHook";
 export { bindLaunchSurface, onLaunchWant } from "./src/main/ets/core/NativeLaunch";
 export {
   onNotificationWant,
