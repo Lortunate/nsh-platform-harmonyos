@@ -25,7 +25,9 @@ pub(crate) fn role_str(role: AccessibilityRole) -> &'static str {
         AccessibilityRole::Checkbox => "checkbox",
         AccessibilityRole::Switch => "switch",
         AccessibilityRole::Radio => "radio",
-        AccessibilityRole::Adjustable | AccessibilityRole::Scrollbar => "slider",
+        AccessibilityRole::Adjustable
+        | AccessibilityRole::Scrollbar
+        | AccessibilityRole::Splitter => "slider",
         AccessibilityRole::Image => "image",
         AccessibilityRole::Link => "link",
         AccessibilityRole::List | AccessibilityRole::Listbox => "list",
@@ -371,6 +373,7 @@ mod tests {
         assert_eq!(role_str(AccessibilityRole::MenuItemRadio), "menuitem");
         assert_eq!(role_str(AccessibilityRole::Listbox), "list");
         assert_eq!(role_str(AccessibilityRole::Option), "button");
+        assert_eq!(role_str(AccessibilityRole::Splitter), "slider");
     }
 
     #[test]

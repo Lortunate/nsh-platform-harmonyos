@@ -751,7 +751,7 @@ fn merge_patch_entries(base: &str, entries: &[PatchEntry]) -> String {
 }
 
 /// NSH crates whose version requirements in third-party nshms are retargeted to
-/// this platform's NSH series (`0.11`) so an nshm built for an earlier NSH does
+/// this platform's NSH series (`0.12`) so an nshm built for an earlier NSH does
 /// not pull a second copy of `nsh-core` into the HarmonyOS runner.
 const RETARGET_NSH_CRATES: &[&str] = &[
     "nsh-core",
@@ -782,7 +782,7 @@ fn target_nsh_minor() -> String {
 }
 
 /// Returns true when a Cargo version requirement string `req` does not accept
-/// `target_version` (for example `"0.8"`, `"^0.7.2"`, `"~0.8.1"` against `0.11.0`),
+/// `target_version` (for example `"0.8"`, `"^0.7.2"`, `"~0.11.1"` against `0.12.0`),
 /// while accepting open lower bounds (`">=0.7"`, `"*"`) and matching requirements.
 fn version_req_needs_retarget(req: &str, target_version: &semver::Version) -> bool {
     let req = req.trim();
@@ -1149,8 +1149,8 @@ fn retarget_tsx_crates(
                     && (ver.major, ver.minor) != (target_version.major, target_version.minor)
                 {
                     // An installed/local NSH crate from a different minor series (e.g.
-                    // `nsh-extra 0.10.0`) cannot unify with the runner's `0.11`
-                    // backend: resolve it directly from the `0.11` series and
+                    // `nsh-extra 0.11.0`) cannot unify with the runner's `0.12`
+                    // backend: resolve it directly from the `0.12` series and
                     // drop any stale lock/workspace patch for the old copy.
                     eprintln!(
                         "warning: replacing local `{}` {} ({}) with crates.io `{target_minor}` to match this platform",
@@ -1184,7 +1184,7 @@ fn retarget_tsx_crates(
                     retargeted_by_pkg.insert(krate.package.clone(), redirected.clone());
                     next.source = crate::nshm::CrateSource::Path(redirected);
                 } else if !is_cargo_registry_source(dir) {
-                    // Local `0.11.x` NSH crate (such as `nsh-extra`): emit a
+                    // Local `0.12.x` NSH crate (such as `nsh-extra`): emit a
                     // matching `[patch.crates-io]` entry so Cargo unifies both
                     // the app's path dependency and `nsh-platform-harmonyos`'s
                     // registry dependency onto a single crate instance.
@@ -2639,28 +2639,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     fn earlier_nsh_requirement_is_detected_and_retargeted_with_metadata_preserved() {
         let target = target_nsh_version();
         assert!(version_req_needs_retarget("0.10", &target));
+        assert!(version_req_needs_retarget("0.11", &target));
         assert!(version_req_needs_retarget("^0.7.2", &target));
-        assert!(version_req_needs_retarget("~0.10.1", &target));
-        assert!(!version_req_needs_retarget("0.11", &target));
-        assert!(!version_req_needs_retarget("^0.11.0", &target));
+        assert!(version_req_needs_retarget("~0.11.1", &target));
+        assert!(!version_req_needs_retarget("0.12", &target));
+        assert!(!version_req_needs_retarget("^0.12.0", &target));
         assert!(!version_req_needs_retarget(">=0.7", &target));
         assert!(!version_req_needs_retarget("*", &target));
 
         assert!(package_needs_retarget(
             &serde_json::json!({
-                "dependencies": [{ "name": "nsh-core", "req": "^0.10", "kind": null, "path": null }]
-            }),
-            &target,
-        ));
-        assert!(!package_needs_retarget(
-            &serde_json::json!({
-                "dependencies": [{ "name": "nsh-core", "req": "^0.10", "kind": null, "path": "/local/nsh-core" }]
-            }),
-            &target,
-        ));
-        assert!(!package_needs_retarget(
-            &serde_json::json!({
                 "dependencies": [{ "name": "nsh-core", "req": "^0.11", "kind": null, "path": null }]
+            }),
+            &target,
+        ));
+        assert!(!package_needs_retarget(
+            &serde_json::json!({
+                "dependencies": [{ "name": "nsh-core", "req": "^0.11", "kind": null, "path": "/local/nsh-core" }]
+            }),
+            &target,
+        ));
+        assert!(!package_needs_retarget(
+            &serde_json::json!({
+                "dependencies": [{ "name": "nsh-core", "req": "^0.12", "kind": null, "path": null }]
             }),
             &target,
         ));
@@ -2711,7 +2712,7 @@ serde = "1"
 
         let generated = fs::read_to_string(expected_dir.join("Cargo.toml")).unwrap();
         assert!(
-            generated.contains("version = \"0.11\", package = \"nsh-core\""),
+            generated.contains("version = \"0.12\", package = \"nsh-core\""),
             "generated:\n{generated}"
         );
         assert!(
@@ -2941,7 +2942,7 @@ pub(crate) use stat_impl::stat_impl;
         let retarget_root = root.join("runner/retargeted");
         fs::create_dir_all(&ws).unwrap();
 
-        // 1. Local 0.10.0 `nsh-extra` switches to Registry("0.11") and drops stale lock/workspace patches.
+        // 1. Local 0.10.0 `nsh-extra` switches to Registry("0.12") and drops stale lock/workspace patches.
         let old_extra = root.join("old-extra");
         fs::create_dir_all(old_extra.join("src")).unwrap();
         fs::write(
@@ -3011,7 +3012,7 @@ pub(crate) use stat_impl::stat_impl;
             "{old_runner_toml}"
         );
 
-        // 2. Local 0.11.x `nsh-extra` emits `[patch.crates-io]`.
+        // 2. Local 0.12.x `nsh-extra` emits `[patch.crates-io]`.
         let local_extra = root.join("local-extra");
         fs::create_dir_all(local_extra.join("src")).unwrap();
         fs::write(
@@ -3087,7 +3088,7 @@ mod retarget_dep_tests {
             "name": "foo",
             "source": "git+https://github.com/acme/foo?rev=abc123",
         });
-        let line = format_retargeted_dep(&dep, "0.11", None);
+        let line = format_retargeted_dep(&dep, "0.12", None);
         assert!(
             line.contains("git = \"https://github.com/acme/foo\""),
             "{line}"
@@ -3097,7 +3098,7 @@ mod retarget_dep_tests {
             "name": "foo",
             "source": "git+https://github.com/acme/foo?branch=dev",
         });
-        assert!(format_retargeted_dep(&dep, "0.11", None).contains("branch = \"dev\""));
+        assert!(format_retargeted_dep(&dep, "0.12", None).contains("branch = \"dev\""));
     }
 }
 
@@ -3140,7 +3141,7 @@ mod review79 {
             fs::write(dir.join("src/lib.rs"), "").unwrap();
             fs::write(
                 dir.join("Cargo.toml"),
-                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nnsh-core = \"0.11\"\n",
+                "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nnsh-core = \"0.12\"\n",
             )
             .unwrap();
             fs::write(
@@ -3206,7 +3207,7 @@ other = { git = "https://example.invalid/other.git", rev = "abc123" }
         .unwrap();
         fixture.workspace_copy();
         let pkg = fixture.effective_package();
-        assert_eq!(pkg["dependencies"][0]["req"], "^0.11");
+        assert_eq!(pkg["dependencies"][0]["req"], "^0.12");
     }
 
     #[test]

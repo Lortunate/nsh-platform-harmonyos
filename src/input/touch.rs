@@ -652,6 +652,11 @@ impl Touches {
                 .as_ref()
                 .is_some_and(|tap| tap.consumes && tap.suppressed.contains(&id))
     }
+    pub(crate) fn suppress_press(&mut self, id: nsh_core::NodeId) {
+        if !self.suppressed_presses.contains(&id) {
+            self.suppressed_presses.push(id);
+        }
+    }
     pub(crate) fn long_press_allowed(&self, id: nsh_core::NodeId) -> bool {
         !self.suppressed_presses.contains(&id)
     }

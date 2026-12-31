@@ -24,6 +24,7 @@ struct Item {
     node: Rc<Node>,
     text: Arc<NativeText>,
     frame: Bounds<Points>,
+    hit_frame: Bounds<Points>,
     matrix: Matrix,
     content: Rect,
     continues: bool,
@@ -47,6 +48,9 @@ impl SelectionTexts for Texts {
     }
     fn frame(&self, i: usize) -> Bounds<Points> {
         self.0[i].frame
+    }
+    fn hit_frame(&self, i: usize) -> Bounds<Points> {
+        self.0[i].hit_frame
     }
     fn key(&self, i: usize) -> u64 {
         u64::from(self.0[i].node.id)
@@ -139,10 +143,15 @@ impl Texts {
                 if text.source.selectable == Some(false) {
                     *chrome = Some((text.text.to_string(), frame));
                 } else if text.can_select() && text.selection_layout(&node.fonts).is_some() {
+                    let hit_frame = nsh_core::selection::expand_hit_frame(
+                        frame,
+                        node.interaction.selection_margins(),
+                    );
                     items.push(Item {
                         node: node.clone(),
                         text,
                         frame,
+                        hit_frame,
                         matrix,
                         content,
                         continues: node.interaction.continues_text(),

@@ -2177,6 +2177,7 @@ fn pointer_style_for_cursor(
         nsh_core::Cursor::Auto | nsh_core::Cursor::Default => PointerStyle::Default,
         nsh_core::Cursor::Pointer => PointerStyle::HandPointing,
         nsh_core::Cursor::Text => PointerStyle::TextCursor,
+        nsh_core::Cursor::VerticalText => PointerStyle::HorizontalTextCursor,
         nsh_core::Cursor::Wait => PointerStyle::Loading,
         nsh_core::Cursor::Progress => PointerStyle::Running,
         nsh_core::Cursor::Help => PointerStyle::Help,
@@ -2263,6 +2264,11 @@ mod tests {
     #[test]
     fn maps_every_css_resize_cursor_to_its_own_native_pointer_style() {
         use nsh_core::Cursor as C;
+        assert_eq!(pointer_style_for_cursor(C::Text), PointerStyle::TextCursor);
+        assert_eq!(
+            pointer_style_for_cursor(C::VerticalText),
+            PointerStyle::HorizontalTextCursor
+        );
         assert_eq!(
             pointer_style_for_cursor(C::ColResize),
             PointerStyle::ResizeLeftRight

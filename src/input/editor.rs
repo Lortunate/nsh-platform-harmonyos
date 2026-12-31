@@ -745,7 +745,7 @@ impl Input {
                 KeyboardType::Phone => "phone",
                 KeyboardType::Email => "email",
                 KeyboardType::Url => "url",
-                _ => "normal",
+                KeyboardType::Default | KeyboardType::AsciiCapable => "normal",
             }
         };
         let enter = match config.return_key {
@@ -764,7 +764,8 @@ impl Input {
             let win = owner.key_window_id();
             (win != nsh_core::ROOT_ID).then_some(win)
         };
-        let (auto_correct, capitalize) = super::editor_state::resolve_input_typing_flags(&config);
+        let (auto_correct, capitalize) =
+            super::editor_state::resolve_input_typing_flags(&config, owner.platform.get().os);
         let font_feature = super::editor_state::format_font_features(
             config.style.font_feature_settings,
             config.style.font_variant,

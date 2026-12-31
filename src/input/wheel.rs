@@ -608,7 +608,7 @@ mod tests {
         assert!(!dup.propagate);
 
         // A is destroyed: gesture releases cleanly, never emits to dead A, and
-        // any listener now under the pointer only observes (`propagate == true`).
+        // re-latches onto B in observe-only mode (`propagate == true`).
         let after_destroy = router.route(
             AxisInput {
                 key: key(3, 12.0, 0.0),
@@ -630,9 +630,9 @@ mod tests {
         ));
         assert!(after_destroy.propagate);
 
-        // Over a non-listener after A is gone, nothing is dispatched and propagation stays true.
+        // While B remains alive, the observer latch stays on B even over a non-listener.
         let non_listener = node(30);
-        let after_empty = router.route(
+        let while_b_alive = router.route(
             AxisInput {
                 key: key(4, 12.0, 0.0),
                 time_ms: 58.0,
@@ -646,6 +646,28 @@ mod tests {
             },
             &[non_listener],
             |&id| id != 10,
+        );
+        assert!(matches!(
+            while_b_alive.dispatch,
+            Some(AxisDispatch::Wheel { target: 20, .. })
+        ));
+        assert!(while_b_alive.propagate);
+
+        // Once B is also destroyed over a non-listener, nothing is dispatched and propagation stays true.
+        let after_empty = router.route(
+            AxisInput {
+                key: key(5, 12.0, 0.0),
+                time_ms: 74.0,
+                action: AxisAction::Update,
+                is_mouse: false,
+                vx: 12.0,
+                vy: 0.0,
+                pinch_scale: None,
+                modifiers: Modifiers::default(),
+                scale: 2.0,
+            },
+            &[non_listener],
+            |&id| id != 10 && id != 20,
         );
         assert_eq!(after_empty.dispatch, None);
         assert!(after_empty.propagate);

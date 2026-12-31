@@ -54,6 +54,9 @@ pub(crate) struct Interaction {
     mouse_registered: Cell<bool>,
     axis_registered: Cell<bool>,
     drag_registered: Cell<bool>,
+    press_active: Cell<bool>,
+    press_pos: Cell<(f32, f32)>,
+    last_file_drag: Cell<Option<nsh_core::MouseEvent>>,
     opacity: Cell<Option<f32>>,
     applied_opacity: Cell<Option<f32>>,
     label: RefCell<Option<Arc<str>>>,
@@ -95,6 +98,9 @@ impl Default for Interaction {
             mouse_registered: Cell::new(false),
             axis_registered: Cell::new(false),
             drag_registered: Cell::new(false),
+            press_active: Cell::new(false),
+            press_pos: Cell::new((0.0, 0.0)),
+            last_file_drag: Cell::new(None),
             opacity: Cell::new(Some(1.0)),
             applied_opacity: Cell::new(Some(1.0)),
             label: RefCell::default(),
@@ -116,8 +122,11 @@ impl Interaction {
     pub(crate) fn selectable_view(&self) -> bool {
         self.props.borrow().selectable_view
     }
-    pub(crate) fn selection_menu(&self) -> Arc<[nsh_core::desktop::MenuItem]> {
-        self.props.borrow().selection_menu.clone()
+    pub(crate) fn context_menu(&self) -> Option<Arc<[nsh_core::desktop::MenuItem]>> {
+        self.props.borrow().context_menu.clone()
+    }
+    pub(crate) fn selection_margins(&self) -> (nsh_core::Points, nsh_core::Points) {
+        self.props.borrow().selection_margins
     }
     pub(crate) fn window_drag(&self) -> Option<bool> {
         self.props.borrow().window_drag
@@ -270,8 +279,17 @@ impl Interaction {
     pub(crate) fn key_content(&self) -> Option<nsh_core::NodeId> {
         self.props.borrow().key_content
     }
-    pub(crate) fn tab_after(&self) -> Option<nsh_core::NodeId> {
+    pub(crate) fn tab_after(&self) -> Option<nsh_core::TabAfter> {
         self.props.borrow().tab_after
+    }
+    pub(crate) fn end_press(&self, owner: &Rc<Node>) -> Result<()> {
+        let was_pressed = self.press_active.replace(false);
+        self.state(owner, state::PRESSED, false)?;
+        if was_pressed && self.mask().contains(EventKind::PressUp) {
+            let (x, y) = self.press_pos.get();
+            owner.emit(EventKind::PressUp, owner.press_payload(x, y));
+        }
+        Ok(())
     }
     pub(crate) fn is_focus_stop(&self) -> bool {
         self.key_focusable.get()
@@ -479,6 +497,8 @@ impl Interaction {
                                     }
                                     owner.interaction.long_fired.set(false);
                                     if owner.press_feedback_allowed() {
+                                        owner.interaction.press_active.set(true);
+                                        owner.interaction.press_pos.set((x, y));
                                         owner.interaction.state(&owner, state::PRESSED, true)?;
                                         if mask.contains(EventKind::PressDown) {
                                             owner.emit(
@@ -495,8 +515,10 @@ impl Interaction {
                                             .borrow_mut()
                                             .record_down(owner.key_window_id(), &input);
                                     }
+                                    let was_pressed = owner.interaction.press_active.replace(false);
                                     owner.interaction.state(&owner, state::PRESSED, false)?;
-                                    if in_clip
+                                    if was_pressed
+                                        && in_clip
                                         && owner.press_feedback_allowed()
                                         && mask.contains(EventKind::PressUp)
                                     {
@@ -768,6 +790,7 @@ impl Interaction {
         }
         let file_drop = !blocked
             && (events.contains(EventKind::FileDragEnter)
+                || events.contains(EventKind::FileDragOver)
                 || events.contains(EventKind::FileDragLeave)
                 || events.contains(EventKind::FileDrop));
         if self.drag_registered.replace(file_drop) != file_drop {
@@ -778,16 +801,19 @@ impl Interaction {
                         if let Some(owner) = weak_enter.upgrade()
                             && let Some(drag) = event.drag_event()
                         {
+                            owner.interaction.last_file_drag.set(None);
                             let _ = drag.set_suggested_drop_operation(DropOperation::Copy);
                             if owner.interaction.mask().contains(EventKind::FileDragEnter) {
                                 let (uris, links) = extract_drag_items(&drag);
+                                let modifiers = owner.host.modifiers();
                                 let payload = if links.is_empty() {
                                     EventPayload::FileDrop(uris)
                                 } else {
                                     EventPayload::FileContents(Box::new(
                                         nsh_core::FileContents::new(Vec::new(), Vec::new(), None)
                                             .with_uris(uris)
-                                            .with_links(links),
+                                            .with_links(links)
+                                            .with_modifiers(modifiers),
                                     ))
                                 };
                                 owner.emit(EventKind::FileDragEnter, payload);
@@ -796,13 +822,43 @@ impl Interaction {
                         Ok(())
                     })
                 });
+                let weak_move = Rc::downgrade(owner);
+                owner.native.borrow_mut().on_drag_move(move |event| {
+                    callback(|| {
+                        if let Some(owner) = weak_move.upgrade()
+                            && let Some(drag) = event.drag_event()
+                        {
+                            let _ = drag.set_suggested_drop_operation(DropOperation::Copy);
+                            if owner.interaction.mask().contains(EventKind::FileDragOver) {
+                                let (position, page_position) = drag_positions(&owner, &drag);
+                                let mouse_event = nsh_core::MouseEvent::new(
+                                    position,
+                                    page_position,
+                                    owner.host.modifiers(),
+                                    None,
+                                );
+                                if nsh_core::input::file_drag_moved(
+                                    &owner.interaction.last_file_drag,
+                                    mouse_event,
+                                ) {
+                                    owner.emit(
+                                        EventKind::FileDragOver,
+                                        EventPayload::Mouse(mouse_event),
+                                    );
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                });
                 let weak_leave = Rc::downgrade(owner);
                 owner.native.borrow_mut().on_drag_leave(move |_| {
                     callback(|| {
-                        if let Some(owner) = weak_leave.upgrade()
-                            && owner.interaction.mask().contains(EventKind::FileDragLeave)
-                        {
-                            owner.emit(EventKind::FileDragLeave, EventPayload::None);
+                        if let Some(owner) = weak_leave.upgrade() {
+                            owner.interaction.last_file_drag.set(None);
+                            if owner.interaction.mask().contains(EventKind::FileDragLeave) {
+                                owner.emit(EventKind::FileDragLeave, EventPayload::None);
+                            }
                         }
                         Ok(())
                     })
@@ -813,32 +869,18 @@ impl Interaction {
                         if let Some(owner) = weak_drop.upgrade()
                             && let Some(drag) = event.drag_event()
                         {
+                            owner.interaction.last_file_drag.set(None);
                             let (uris, links) = extract_drag_items(&drag);
                             if !uris.is_empty() || !links.is_empty() {
                                 let _ = drag.set_drag_result(DragResult::Successful);
                                 if owner.interaction.mask().contains(EventKind::FileDrop) {
-                                    let scale = owner.effective_scale();
-                                    let surface = owner.key_surface_root();
-                                    let origin = surface
-                                        .native
-                                        .borrow()
-                                        .layout_position_in_window()
-                                        .map(|offset| (offset.x, offset.y))
-                                        .unwrap_or((0, 0));
-                                    let page_position = nsh_core::Point::new(
-                                        nsh_core::Points(
-                                            (drag.touch_point_x_to_window() - origin.0 as f32)
-                                                / scale,
-                                        ),
-                                        nsh_core::Points(
-                                            (drag.touch_point_y_to_window() - origin.1 as f32)
-                                                / scale,
-                                        ),
-                                    );
+                                    let (_, page_position) = drag_positions(&owner, &drag);
+                                    let modifiers = owner.host.modifiers();
                                     let payload = if links.is_empty() {
                                         EventPayload::FileDropAt {
                                             uris,
                                             page_position,
+                                            modifiers,
                                         }
                                     } else {
                                         EventPayload::FileContents(Box::new(
@@ -848,7 +890,8 @@ impl Interaction {
                                                 Some(page_position),
                                             )
                                             .with_uris(uris)
-                                            .with_links(links),
+                                            .with_links(links)
+                                            .with_modifiers(modifiers),
                                         ))
                                     };
                                     owner.emit(EventKind::FileDrop, payload);
@@ -859,8 +902,10 @@ impl Interaction {
                     })
                 });
             } else {
+                self.last_file_drag.set(None);
                 let mut native = owner.native.borrow_mut();
                 native.off_event(E::OnDragEnter)?;
+                native.off_event(E::OnDragMove)?;
                 native.off_event(E::OnDragLeave)?;
                 native.off_event(E::OnDrop)?;
             }
@@ -919,6 +964,7 @@ impl Interaction {
         let selection_changed = old_props.selectable_view != props.selectable_view;
         let selection_doc_changed = old_props.selection_document != props.selection_document
             || old_props.document_line != props.document_line;
+        let context_menu_changed = old_props.context_menu != props.context_menu;
         let pointer_changed = old_props.pointer_events != props.pointer_events;
         let window_control_changed = old_props.window_control != props.window_control;
         let focusable_changed = old_props.focusable != props.focusable
@@ -997,6 +1043,15 @@ impl Interaction {
             owner.selection_configure()?;
         } else if selection_doc_changed && owner.has_selection() {
             owner.selection_refresh()?;
+        }
+        if context_menu_changed
+            && let Some(selected) = owner
+                .selected_text
+                .borrow()
+                .as_ref()
+                .and_then(std::rc::Weak::upgrade)
+        {
+            selected.update_wrapper()?;
         }
         self.sync_key_focus(owner)
     }
@@ -2372,6 +2427,38 @@ fn handle_window_drag_press(
         }
     }
     Ok(())
+}
+
+fn drag_positions(
+    owner: &Rc<Node>,
+    drag: &ohos_arkui_binding::api::drag::DragEvent<'_>,
+) -> (
+    nsh_core::Point<nsh_core::Points>,
+    nsh_core::Point<nsh_core::Points>,
+) {
+    let scale = owner.effective_scale();
+    let surface = owner.key_surface_root();
+    let origin = surface
+        .native
+        .borrow()
+        .layout_position_in_window()
+        .map(|offset| (offset.x, offset.y))
+        .unwrap_or((0, 0));
+    let px = (drag.touch_point_x_to_window() - origin.0 as f32) / scale;
+    let py = (drag.touch_point_y_to_window() - origin.1 as f32) / scale;
+    let page_position = nsh_core::Point::new(nsh_core::Points(px), nsh_core::Points(py));
+    let local_position = if owner.id == surface.id {
+        page_position
+    } else {
+        owner
+            .input_in_root(&surface)
+            .ok()
+            .flatten()
+            .and_then(|matrix| crate::render::geometry::local_point(&matrix.0, (px, py)))
+            .map(|(lx, ly)| nsh_core::Point::new(nsh_core::Points(lx), nsh_core::Points(ly)))
+            .unwrap_or(page_position)
+    };
+    (local_position, page_position)
 }
 
 fn extract_drag_items(

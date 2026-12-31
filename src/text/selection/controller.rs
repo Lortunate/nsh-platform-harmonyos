@@ -464,11 +464,94 @@ impl Node {
         }
         self.update_wrapper()
     }
+    pub(crate) fn resolved_context_menu(
+        &self,
+    ) -> Option<std::sync::Arc<[nsh_core::desktop::MenuItem]>> {
+        let mut found = self.interaction.context_menu();
+        let mut ancestor = self.parent_node.borrow().upgrade();
+        while let Some(node) = ancestor {
+            if node.interaction.selectable_view()
+                && let Some(menu) = node.interaction.context_menu()
+            {
+                found = Some(menu);
+            }
+            ancestor = node.parent_node.borrow().upgrade();
+        }
+        found
+    }
     pub(crate) fn selection_menu(&self) -> Option<ViewMenu> {
         // A selectable block keeps its hidden menu; disabling selection removes its actions.
         if !self.selectable() && !self.has_selection() {
             return None;
         }
+        let (copy_label, select_all_label) =
+            localized_selection_labels(self.spoken_locale().as_str());
+        let items = if let Some(custom) = self.resolved_context_menu() {
+            if custom.is_empty() {
+                return None;
+            }
+            let expanded = nsh_core::desktop::MenuItem::with_inline_expanded(&custom);
+            let mut items = Vec::new();
+            for item in expanded {
+                let nsh_core::desktop::MenuItem::Action(action) = item else {
+                    continue;
+                };
+                if !action.enabled {
+                    continue;
+                }
+                match action.role {
+                    Some(nsh_core::desktop::MenuRole::Copy) => {
+                        let label = if action.label.is_empty() {
+                            copy_label.to_owned()
+                        } else {
+                            action.label
+                        };
+                        items.push(ViewAction {
+                            kind: "action".into(),
+                            name: "copy".into(),
+                            label,
+                        });
+                    }
+                    Some(nsh_core::desktop::MenuRole::SelectAll) => {
+                        let label = if action.label.is_empty() {
+                            select_all_label.to_owned()
+                        } else {
+                            action.label
+                        };
+                        items.push(ViewAction {
+                            kind: "action".into(),
+                            name: "select-all".into(),
+                            label,
+                        });
+                    }
+                    None if action.id != 0 && !action.label.is_empty() => {
+                        items.push(ViewAction {
+                            kind: "action".into(),
+                            name: format!("menu:{}", action.id),
+                            label: action.label,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            if items.is_empty() {
+                return None;
+            }
+            items
+        } else {
+            vec![
+                ViewAction {
+                    kind: "action".into(),
+                    name: "copy".into(),
+                    label: copy_label.into(),
+                },
+                ViewAction {
+                    kind: "action".into(),
+                    name: "select-all".into(),
+                    label: select_all_label.into(),
+                },
+            ]
+        };
         let anchor = self
             .selection_area
             .borrow()
@@ -484,22 +567,7 @@ impl Node {
                 && self.visible_in_tree(),
             x: anchor.0.clamp(-16384.0, 16384.0) as f64,
             y: anchor.1.clamp(-16384.0, 16384.0) as f64,
-            items: {
-                let (copy_label, select_all_label) =
-                    localized_selection_labels(self.spoken_locale().as_str());
-                vec![
-                    ViewAction {
-                        kind: "action".into(),
-                        name: "copy".into(),
-                        label: copy_label.into(),
-                    },
-                    ViewAction {
-                        kind: "action".into(),
-                        name: "select-all".into(),
-                        label: select_all_label.into(),
-                    },
-                ]
-            },
+            items,
         })
     }
     pub(crate) fn selection_action(&self, event: &NativeViewAction) -> Result<bool> {
@@ -522,6 +590,21 @@ impl Node {
             }
             Some("menu") if event.action == "select-all" => {
                 self.selection_command(Command::SelectAll)?;
+            }
+            Some("menu") => {
+                let Some(id) = event
+                    .action
+                    .strip_prefix("menu:")
+                    .and_then(|raw| raw.parse::<u32>().ok())
+                    .filter(|&id| id != 0)
+                else {
+                    return Ok(false);
+                };
+                self.selection.menu.set(false);
+                self.update_wrapper()?;
+                let (kind, payload) = crate::services::desktop::menu_select_payload(id);
+                self.control
+                    .dispatch_event(nsh_core::ROOT_ID, kind, payload);
             }
             _ => return Ok(false),
         }

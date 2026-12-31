@@ -860,16 +860,19 @@ impl Mounter {
         };
         let (file_uris, links) = nsh_core::platform::split_dropped_urls(uris)?;
         let page_position = nsh_core::Point::new(nsh_core::Points(x), nsh_core::Points(y));
+        let modifiers = self.host.modifiers();
         let payload = if links.is_empty() {
             nsh_core::EventPayload::FileDropAt {
                 uris: file_uris,
                 page_position,
+                modifiers,
             }
         } else {
             nsh_core::EventPayload::FileContents(Box::new(
                 nsh_core::FileContents::new(Vec::new(), Vec::new(), Some(page_position))
                     .with_uris(file_uris)
-                    .with_links(links),
+                    .with_links(links)
+                    .with_modifiers(modifiers),
             ))
         };
         target.emit(nsh_core::EventKind::FileDrop, payload);

@@ -2520,65 +2520,59 @@ impl Mounter {
                     self.desktop.hosted_main_window,
                 )
             });
-        let mut items = Vec::new();
-        if has_selection {
-            items.push(WireMenuItem {
-                kind: "action".into(),
-                id: 0,
-                label: self.desktop.labels.label(MenuRole::Copy).to_owned(),
-                enabled: true,
-                checked: None,
-                shortcut: Some("Ctrl+C".into()),
-                role: Some("copy".into()),
-                destructive: false,
-                icon: None,
-                items: Vec::new(),
-            });
-        }
-        items.push(WireMenuItem {
-            kind: "action".into(),
-            id: 0,
-            label: self.desktop.labels.label(MenuRole::SelectAll).to_owned(),
-            enabled: true,
-            checked: None,
-            shortcut: Some("Ctrl+A".into()),
-            role: Some("selectAll".into()),
-            destructive: false,
-            icon: None,
-            items: Vec::new(),
-        });
-        let mut custom = target.interaction.selection_menu();
-        if custom.is_empty() {
-            let mut ancestor = target.parent_node.borrow().upgrade();
-            while let Some(node) = ancestor {
-                if node.interaction.selectable_view() {
-                    let menu = node.interaction.selection_menu();
-                    if !menu.is_empty() {
-                        custom = menu;
-                        break;
-                    }
-                }
-                ancestor = node.parent_node.borrow().upgrade();
+        let items = if let Some(custom) = target.resolved_context_menu() {
+            if custom.is_empty() {
+                self.desktop.selection_menu_target = None;
+                return Ok(());
             }
-        }
-        if !custom.is_empty() {
-            let extra = self.serialize_desktop_menu(&custom);
-            if !extra.is_empty() {
+            fn disable_copy_without_selection(items: &mut [WireMenuItem], has_selection: bool) {
+                if has_selection {
+                    return;
+                }
+                for item in items {
+                    if item.role.as_deref() == Some("copy") {
+                        item.enabled = false;
+                    }
+                    disable_copy_without_selection(&mut item.items, has_selection);
+                }
+            }
+            let mut items = self.serialize_desktop_menu(&custom);
+            disable_copy_without_selection(&mut items, has_selection);
+            if items.is_empty() {
+                self.desktop.selection_menu_target = None;
+                return Ok(());
+            }
+            items
+        } else {
+            let mut items = Vec::new();
+            if has_selection {
                 items.push(WireMenuItem {
-                    kind: "separator".into(),
+                    kind: "action".into(),
                     id: 0,
-                    label: String::new(),
-                    enabled: false,
+                    label: self.desktop.labels.label(MenuRole::Copy).to_owned(),
+                    enabled: true,
                     checked: None,
-                    shortcut: None,
-                    role: None,
+                    shortcut: Some("Ctrl+C".into()),
+                    role: Some("copy".into()),
                     destructive: false,
                     icon: None,
                     items: Vec::new(),
                 });
-                items.extend(extra);
             }
-        }
+            items.push(WireMenuItem {
+                kind: "action".into(),
+                id: 0,
+                label: self.desktop.labels.label(MenuRole::SelectAll).to_owned(),
+                enabled: true,
+                checked: None,
+                shortcut: Some("Ctrl+A".into()),
+                role: Some("selectAll".into()),
+                destructive: false,
+                icon: None,
+                items: Vec::new(),
+            });
+            items
+        };
         let window_id = target.key_window_id();
         let is_main =
             window_id == nsh_core::ROOT_ID || self.desktop.hosted_main_window == Some(window_id);
@@ -3200,6 +3194,7 @@ impl Mounter {
         // Each frame uses the most recent marker. Batch-local state also keeps
         // an unclosed scope from leaking into a later commit or deferred replay.
         let mut frame_content = None;
+        let mut carried_frames = nsh_core::transition::CarriedFrames::default();
         let mut nav_shader_configured = false;
         let mut batch_created_ids: Vec<NodeId> = Vec::new();
         let mut stale_values: Vec<NodeId> = Vec::new();
@@ -3505,6 +3500,17 @@ impl Mounter {
                             self.delete(id, &preserved)?;
                         }
                     }
+                    MountItem::FrameFrom { id, from, by } => {
+                        if let Ok(source) = self.node(from) {
+                            let live = source.live.borrow();
+                            carried_frames.carry(
+                                id,
+                                by,
+                                source.frame.get().into(),
+                                live.as_deref().map(crate::render::transition::Live::inner),
+                            );
+                        }
+                    }
                     MountItem::FrameContent { id, resize, size } => {
                         frame_content = Some((id, (resize, size)));
                     }
@@ -3512,6 +3518,7 @@ impl Mounter {
                         let content = frame_content
                             .take_if(|(owner, _)| *owner == id)
                             .map(|(_, content)| content);
+                        let carried = carried_frames.take(id);
                         if motion.is_created_in_batch(id) || !self.frozen(id) {
                             let mut rect: Rect = frame.into();
                             if id == nsh_core::ROOT_ID {
@@ -3521,6 +3528,7 @@ impl Mounter {
                                 rect,
                                 motion.frame_animation(id),
                                 content,
+                                carried,
                             )?;
                         }
                     }
@@ -3682,8 +3690,11 @@ impl Mounter {
                             }
                         }
                     }
-                    // These projections are opt-in for the terminal backend.
-                    MountItem::TreeOrder(_) | MountItem::ProjectStates { .. } => {}
+                    // These projections are opt-in for the terminal backend; Tab
+                    // navigation on HarmonyOS orders focus stops in Rust.
+                    MountItem::TreeOrder(_)
+                    | MountItem::ProjectStates { .. }
+                    | MountItem::Directions(_) => {}
                     MountItem::ScrollConfig {
                         id,
                         horizontal,
@@ -4097,6 +4108,23 @@ impl Mounter {
                         | Command::SetAppUrl(_)
                         | Command::PushAppUrl(_)
                         | Command::CancelPress => {}
+                        Command::EndPresses => {
+                            if let Ok(root) = self.node(id).cloned() {
+                                let mut stack = vec![root];
+                                while let Some(node) = stack.pop() {
+                                    self.touches.borrow_mut().suppress_press(node.id);
+                                    node.interaction.end_press(&node)?;
+                                    for child in node
+                                        .children
+                                        .borrow()
+                                        .iter()
+                                        .filter_map(std::rc::Weak::upgrade)
+                                    {
+                                        stack.push(child);
+                                    }
+                                }
+                            }
+                        }
                         Command::TextLocale(locale) => {
                             if self.text_locale.replace(Some(locale)) != Some(locale) {
                                 for node in self.nodes.values() {
