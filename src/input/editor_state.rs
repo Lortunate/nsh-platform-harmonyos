@@ -250,10 +250,14 @@ pub(crate) fn format_font_features(
     (!out.is_empty()).then_some(out)
 }
 
-/// Resolves `(auto_correct, capitalize_mode)` for an `<Input>`, suppressing auto-correct
-/// and auto-capitalization when `InputConfig::visible_password()` holds (a plain-text
-/// password field after a "show password" toggle).
-pub(crate) fn resolve_input_typing_flags(config: &nsh_core::InputConfig) -> (bool, u32) {
+/// Resolves `(auto_correct, capitalize_mode)` for an `<Input>`, honoring
+/// `InputConfig::checks_spelling(os)` and suppressing auto-correct and
+/// auto-capitalization when `InputConfig::visible_password()` holds (a
+/// plain-text password field after a "show password" toggle).
+pub(crate) fn resolve_input_typing_flags(
+    config: &nsh_core::InputConfig,
+    os: nsh_core::platform::Os,
+) -> (bool, u32) {
     if config.visible_password() {
         return (false, 0);
     }
@@ -263,7 +267,10 @@ pub(crate) fn resolve_input_typing_flags(config: &nsh_core::InputConfig) -> (boo
         nsh_core::AutoCapitalize::Sentences => 2,
         nsh_core::AutoCapitalize::Characters => 3,
     };
-    (config.auto_correct, capitalize)
+    (
+        config.auto_correct && config.checks_spelling(os),
+        capitalize,
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -752,11 +759,38 @@ mod tests {
             auto_capitalize: nsh_core::AutoCapitalize::Sentences,
             ..nsh_core::InputConfig::default()
         };
-        assert_eq!(resolve_input_typing_flags(&cfg), (true, 2));
+        assert_eq!(
+            resolve_input_typing_flags(&cfg, nsh_core::platform::Os::Android),
+            (true, 2)
+        );
+        cfg.spell_check = Some(false);
+        assert_eq!(
+            resolve_input_typing_flags(&cfg, nsh_core::platform::Os::Android),
+            (false, 2)
+        );
+        assert_eq!(
+            resolve_input_typing_flags(&cfg, nsh_core::platform::Os::Linux),
+            (false, 2)
+        );
+        cfg.spell_check = Some(true);
+        assert_eq!(
+            resolve_input_typing_flags(&cfg, nsh_core::platform::Os::Linux),
+            (true, 2)
+        );
+        cfg.auto_correct = false;
+        assert_eq!(
+            resolve_input_typing_flags(&cfg, nsh_core::platform::Os::Android),
+            (false, 2)
+        );
+        cfg.auto_correct = true;
+        cfg.spell_check = None;
         cfg.auto_fill = nsh_core::AutoFill::Password;
         cfg.secure = false;
         assert!(cfg.visible_password());
-        assert_eq!(resolve_input_typing_flags(&cfg), (false, 0));
+        assert_eq!(
+            resolve_input_typing_flags(&cfg, nsh_core::platform::Os::Android),
+            (false, 0)
+        );
     }
 
     #[test]

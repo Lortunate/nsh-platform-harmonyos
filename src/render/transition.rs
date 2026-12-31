@@ -238,6 +238,15 @@ impl Live {
                 .is_none_or(|style| !style.transform.is_identity())
     }
 
+    pub(crate) fn inner(&self) -> &transition::Live {
+        &self.inner
+    }
+
+    pub(crate) fn resume_frame(&mut self, carried: transition::CarriedFrame, start: Rect) {
+        self.inner
+            .resume_frame(carried, Bounds::<Points>::from(start));
+    }
+
     pub(crate) fn frame_target(&self) -> Option<Rect> {
         self.inner.frame_target().map(Rect::from)
     }
@@ -802,6 +811,57 @@ mod tests {
 
         let done = live.step(260.0, mid_rect, &mut style);
         assert!(done.removed);
+    }
+
+    #[test]
+    fn carried_frame_resumes_interrupted_move_on_replacement_view() {
+        let spring = LayoutTransition::spring(nsh_core::element::Spring::new(300.0));
+        let anim = LayoutAnimation {
+            update: Some(spring),
+            ..LayoutAnimation::default()
+        };
+        let a = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        let b = Rect {
+            x: 200.0,
+            y: 0.0,
+            width: 300.0,
+            height: 200.0,
+        };
+        let mut old_live = Live::default();
+        assert!(old_live.frame(a, b, Some(&anim)));
+        let mut style = Box::default();
+        old_live.step(0.0, a, &mut style);
+        let mid = old_live.step(80.0, a, &mut style);
+        let shown = mid.frame.expect("in-flight old frame");
+        assert!(shown.x > a.x && shown.x < b.x);
+
+        let mut carried = transition::CarriedFrames::default();
+        let new_id = 99;
+        carried.carry(
+            new_id,
+            nsh_core::FrameCarry {
+                side: None,
+                rates: [1.0, 1.0, 1.0, 1.0],
+            },
+            Bounds::from(shown),
+            Some(old_live.inner()),
+        );
+        let taken = carried.take(new_id).expect("carried frame for replacement");
+        let start = b;
+        let resumed_shown = Rect::from(taken.shown(Bounds::from(start)));
+        assert!((resumed_shown.x - shown.x).abs() < 1e-3);
+
+        let mut new_live = Live::default();
+        new_live.resume_frame(taken, start);
+        assert_eq!(new_live.frame_target(), Some(start));
+        // Retargeting back toward `a` takes over from the resumed move smoothly.
+        assert!(new_live.frame(resumed_shown, a, Some(&anim)));
+        assert_eq!(new_live.frame_target(), Some(a));
     }
 
     #[test]

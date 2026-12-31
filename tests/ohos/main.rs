@@ -5236,4 +5236,24 @@ function stripImportsAndExports(src) {
             }
         }
     }
+
+    #[test]
+    fn tab_after_list_places_anchored_view_after_list_children() {
+        use nsh_core::TabAfter;
+
+        let ordered = nsh_core::input::tab_order(
+            1u32,
+            |&id| match id {
+                1 => vec![2, 5, 6],
+                2 => vec![3, 4],
+                _ => vec![],
+            },
+            |&id| id,
+            |&id| match id {
+                6 => Some(TabAfter::List(2)),
+                _ => None,
+            },
+        );
+        assert_eq!(ordered, vec![1, 2, 3, 4, 6, 5]);
+    }
 }

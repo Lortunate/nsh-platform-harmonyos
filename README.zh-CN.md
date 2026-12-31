@@ -21,8 +21,8 @@ NSH 的 Gallery 运行在 OpenHarmony 7.0（API 26）模拟器上。
 
 ## 使用
 
-这个平台是一个提供 `harmonyos` target 的 [nshm](https://nsh.dev/docs/nshm#platform-nshm)。它跟随 NSH 的正式发布版本（`0.11`），
-使用对应的[正式版](https://nsh.dev/docs/installation) `nsh`（`0.11`）即可。在应用目录里执行：
+这个平台是一个提供 `harmonyos` target 的 [nshm](https://nsh.dev/docs/nshm#platform-nshm)。它跟随 NSH 的正式发布版本（`0.12`），
+使用对应的[正式版](https://nsh.dev/docs/installation) `nsh`（`0.12`）即可。在应用目录里执行：
 
 ```sh
 nsh add nsh-platform-harmonyos
@@ -191,7 +191,7 @@ CLI 写出的是标准的 Stage 模型应用：`EntryAbility` 加载 `pages/Inde
 
 ## 跟进 NSH
 
-这个平台针对 crates.io 上发布的 NSH `0.11` 系列 crate 构建（如需测试本地 NSH 仓库，可以在 `Cargo.toml` 里临时添加
+这个平台针对 crates.io 上发布的 NSH `0.12` 系列 crate 构建（如需测试本地 NSH 仓库，可以在 `Cargo.toml` 里临时添加
 `[patch.crates-io]` 指向本地路径）。mount item、文本引擎和事件都是 NSH 的协议，会随版本增长；新版 NSH 可能加入这个后端还没处理的
 mount item，在处理之前会被跳过（`render/mount.rs`）。
 

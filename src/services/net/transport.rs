@@ -536,6 +536,13 @@ fn run(
             .proxy(proxy)
             .build()
             .run()?,
+        (HttpBody::Shared(bytes), _) => builder
+            .body(bytes.bytes())?
+            .with_agent(agent)
+            .configure()
+            .proxy(proxy)
+            .build()
+            .run()?,
         (HttpBody::Stream, Some(chunks)) => {
             let reader = BodyReader {
                 chunks,
@@ -950,6 +957,67 @@ mod tests {
             }
         }
         assert_eq!(body, b"reuse");
+        wait_zero_permits(&net.requests, Duration::from_secs(2));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn shared_http_body_sends_exact_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (body_tx, body_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let body_start = pos + 4;
+                    if raw.len() - body_start >= 11 {
+                        body_tx
+                            .send(raw[body_start..body_start + 11].to_vec())
+                            .unwrap();
+                        break;
+                    }
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+            stream.flush().unwrap();
+        });
+
+        let net = test_network();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let _task = net.fetch(
+            HttpRequest {
+                method: "POST".into(),
+                url: format!("http://{addr}/shared"),
+                headers: Vec::new(),
+                body: HttpBody::Shared(b"hello-world".to_vec().into()),
+                follow_redirects: true,
+                cache: HttpCache::Default,
+            },
+            Box::new(move |ev| {
+                let _ = ev_tx.send(ev);
+            }),
+        );
+        loop {
+            match ev_rx.recv_timeout(Duration::from_secs(2)).unwrap() {
+                FetchEvent::End => break,
+                FetchEvent::Failed(err) => panic!("unexpected failure: {err}"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            body_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"hello-world"
+        );
         wait_zero_permits(&net.requests, Duration::from_secs(2));
         server.join().unwrap();
     }
